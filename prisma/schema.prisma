@@ -444,19 +444,34 @@ model Payment {
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 
+  // HDFC SmartGateway & Extended Tracking fields
+  hdfcOrderId      String?       @unique @map("hdfc_order_id")
+  hdfcSessionId    String?       @map("hdfc_session_id")
+  paymentUrl       String?       @map("payment_url")
+  method           String?
+  receiptId        String?       @unique @map("receipt_id")
+  paidAt           DateTime?     @map("paid_at")
+  refundId         String?       @map("refund_id")
+  refundAmount     Int?          @map("refund_amount")
+  refundStatus     String?       @map("refund_status")
+  failureReason    String?       @map("failure_reason")
+  expiresAt        DateTime?     @map("expires_at")
+
   enrollment Enrollment     @relation(fields: [enrollmentId], references: [id])
   user       User           @relation(fields: [userId], references: [id])
   events     PaymentEvent[]
 
   @@index([enrollmentId])
   @@index([userId])
+  @@index([status])
+  @@index([expiresAt])
   @@map("payments")
 }
 
 model PaymentEvent {
   id          String   @id @default(uuid())
   paymentId   String
-  eventId     String?
+  eventId     String?  @unique
   type        String
   processedAt DateTime @default(now())
   note        String?
