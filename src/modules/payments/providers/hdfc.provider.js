@@ -1,6 +1,7 @@
 'use strict';
 
 const axios = require('axios');
+const crypto = require('crypto');
 const config = require('../../../config');
 const logger = require('../../../libs/logger');
 
@@ -168,6 +169,109 @@ class HdfcProvider {
       normalizedError.statusCode = status || 502;
       normalizedError.raw = errorResponse;
       throw normalizedError;
+    }
+  }
+
+  /**
+   * Verifies HMAC-SHA256 signature returned by HDFC SmartGateway / Juspay.
+   *
+   * Evaluates both Algorithm A (Standard Juspay Double-Encoding) and
+   * Algorithm B (Simple-Encoding Fallback) across Hex and Base64 representations.
+   *
+   * @param {Object} params - Query parameters or Form POST body received from gateway
+   * @param {string} signature - HMAC-SHA256 signature string to verify
+   * @returns {boolean} True if signature matches, false otherwise
+   */
+  verifySignature(params, signature) {
+    if (!this.isConfigured) {
+      logger.warn('[HDFC Provider] Signature verification requested while payment integration is unconfigured');
+      return false;
+    }
+
+    if (!signature || typeof signature !== 'string') {
+      logger.warn('[HDFC Provider] No valid signature string provided for verification');
+      return false;
+    }
+
+    if (!params || typeof params !== 'object') {
+      logger.warn('[HDFC Provider] No parameters object provided for signature verification');
+      return false;
+    }
+
+    const trimmedSignature = signature.trim();
+    if (!trimmedSignature) return false;
+
+    try {
+      const ignoredKeys = new Set([
+        'signature',
+        'signature_algorithm',
+        '__v',
+        'id',
+        '_id',
+        'payment_status',
+        'requestId',
+        'enrollmentId',
+        'message',
+        'failed',
+      ]);
+
+      const sortedKeys = Object.keys(params)
+        .filter(
+          (key) =>
+            !ignoredKeys.has(key) &&
+            params[key] !== undefined &&
+            params[key] !== null &&
+            params[key] !== '',
+        )
+        .sort();
+
+      // Algorithm A: Double URL-Encoding (Official Juspay Specification)
+      const signedParamsA = sortedKeys.map((key) => ({
+        key: encodeURIComponent(key),
+        value: encodeURIComponent(String(params[key])),
+      }));
+      const baseStringA = signedParamsA.map((p) => `${p.key}=${p.value}`).join('&');
+      const finalDataA = encodeURIComponent(baseStringA);
+
+      const expectedAHex = crypto
+        .createHmac('sha256', this.responseKey)
+        .update(finalDataA)
+        .digest('hex');
+      const expectedAB64 = crypto
+        .createHmac('sha256', this.responseKey)
+        .update(finalDataA)
+        .digest('base64');
+
+      // Algorithm B: Simple Encoding (Common Sandbox / Gateway variant)
+      const baseStringB = sortedKeys.map((key) => `${key}=${params[key]}`).join('&');
+
+      const expectedBHex = crypto
+        .createHmac('sha256', this.responseKey)
+        .update(baseStringB)
+        .digest('hex');
+      const expectedBB64 = crypto
+        .createHmac('sha256', this.responseKey)
+        .update(baseStringB)
+        .digest('base64');
+
+      const candidates = [expectedAHex, expectedAB64, expectedBHex, expectedBB64];
+
+      const match = candidates.some(
+        (expected) =>
+          expected.toLowerCase() === trimmedSignature.toLowerCase() ||
+          expected === trimmedSignature,
+      );
+
+      if (match) {
+        logger.info('[HDFC Provider] Signature verified successfully');
+        return true;
+      }
+
+      logger.warn(`[HDFC Provider] Signature mismatch. Received: ${trimmedSignature}`);
+      return false;
+    } catch (err) {
+      logger.error(`[HDFC Provider] Signature verification exception: ${err.message}`);
+      return false;
     }
   }
 }

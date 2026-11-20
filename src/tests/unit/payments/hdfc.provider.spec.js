@@ -197,4 +197,105 @@ describe('Unit: HdfcProvider REST Client (PAY-04)', () => {
       ).rejects.toThrow('HDFC Session Error: connect ETIMEDOUT 10.0.0.1:443');
     });
   });
+
+  describe('Signature Verification (verifySignature) (PAY-05)', () => {
+    const crypto = require('crypto');
+    const testSecret = 'TEST_RESPONSE_KEY_123456';
+    const provider = new HdfcProvider({
+      clientId: 'SG4725',
+      apiKey: 'TEST_API_KEY',
+      responseKey: testSecret,
+    });
+
+    const sampleParams = {
+      order_id: 'ORD_12345',
+      status: 'CHARGED',
+      amount: '500.00',
+      currency: 'INR',
+    };
+
+    it('should verify signature generated using Algorithm A (Double URL-Encoding) in Hex', () => {
+      // Calculate Algorithm A expected Hex
+      const sortedKeys = ['amount', 'currency', 'order_id', 'status'];
+      const baseStringA = sortedKeys
+        .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(sampleParams[k])}`)
+        .join('&');
+      const finalA = encodeURIComponent(baseStringA);
+      const signatureAHex = crypto.createHmac('sha256', testSecret).update(finalA).digest('hex');
+
+      const isValid = provider.verifySignature(sampleParams, signatureAHex);
+      expect(isValid).toBe(true);
+    });
+
+    it('should verify signature generated using Algorithm A in Base64', () => {
+      const sortedKeys = ['amount', 'currency', 'order_id', 'status'];
+      const baseStringA = sortedKeys
+        .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(sampleParams[k])}`)
+        .join('&');
+      const finalA = encodeURIComponent(baseStringA);
+      const signatureAB64 = crypto.createHmac('sha256', testSecret).update(finalA).digest('base64');
+
+      const isValid = provider.verifySignature(sampleParams, signatureAB64);
+      expect(isValid).toBe(true);
+    });
+
+    it('should verify signature generated using Algorithm B (Simple Encoding) fallback', () => {
+      const sortedKeys = ['amount', 'currency', 'order_id', 'status'];
+      const baseStringB = sortedKeys.map((k) => `${k}=${sampleParams[k]}`).join('&');
+      const signatureBHex = crypto.createHmac('sha256', testSecret).update(baseStringB).digest('hex');
+
+      const isValid = provider.verifySignature(sampleParams, signatureBHex);
+      expect(isValid).toBe(true);
+    });
+
+    it('should ignore system fields (__v, signature, enrollmentId, requestId, message)', () => {
+      const sortedKeys = ['amount', 'currency', 'order_id', 'status'];
+      const baseStringB = sortedKeys.map((k) => `${k}=${sampleParams[k]}`).join('&');
+      const signatureBHex = crypto.createHmac('sha256', testSecret).update(baseStringB).digest('hex');
+
+      const paramsWithSystemFields = {
+        ...sampleParams,
+        signature: signatureBHex,
+        signature_algorithm: 'HMAC-SHA256',
+        enrollmentId: 'enr_xyz',
+        requestId: 'req_abc',
+        message: 'Transaction completed',
+        __v: 0,
+      };
+
+      const isValid = provider.verifySignature(paramsWithSystemFields, signatureBHex);
+      expect(isValid).toBe(true);
+    });
+
+    it('should reject tampered parameters', () => {
+      const sortedKeys = ['amount', 'currency', 'order_id', 'status'];
+      const baseStringB = sortedKeys.map((k) => `${k}=${sampleParams[k]}`).join('&');
+      const validSignature = crypto.createHmac('sha256', testSecret).update(baseStringB).digest('hex');
+
+      const tamperedParams = {
+        ...sampleParams,
+        amount: '10.00', // Attacker altered amount
+      };
+
+      const isValid = provider.verifySignature(tamperedParams, validSignature);
+      expect(isValid).toBe(false);
+    });
+
+    it('should reject invalid or forged signatures', () => {
+      const isForgedValid = provider.verifySignature(sampleParams, 'forged_fake_signature_abc123');
+      expect(isForgedValid).toBe(false);
+    });
+
+    it('should safely return false when signature or params are missing or invalid', () => {
+      expect(provider.verifySignature(sampleParams, '')).toBe(false);
+      expect(provider.verifySignature(sampleParams, null)).toBe(false);
+      expect(provider.verifySignature(sampleParams, undefined)).toBe(false);
+      expect(provider.verifySignature(null, 'valid_looking_sig')).toBe(false);
+    });
+
+    it('should return false when provider is unconfigured', () => {
+      const unconfigured = new HdfcProvider({ clientId: '', apiKey: '', responseKey: '' });
+      expect(unconfigured.verifySignature(sampleParams, 'any_signature')).toBe(false);
+    });
+  });
 });
