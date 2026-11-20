@@ -9,6 +9,7 @@ const {
   TERMINAL_FAILURES,
   HDFC_WEBHOOK_EVENTS,
   DEFAULT_CURRENCY,
+  VALID_TRANSITIONS,
 } = require('../../../modules/payments/constants/payment.constants');
 
 describe('Unit: Central Config & Payment Constants (PAY-03)', () => {
@@ -79,6 +80,18 @@ describe('Unit: Central Config & Payment Constants (PAY-03)', () => {
       expect(HDFC_WEBHOOK_EVENTS.REFUND_FAILED).toBe('REFUND_FAILED');
       expect(DEFAULT_CURRENCY).toBe('INR');
       expect(Object.isFrozen(HDFC_WEBHOOK_EVENTS)).toBe(true);
+    });
+
+    it('should export frozen VALID_TRANSITIONS mapping legal payment state transitions', () => {
+      expect(VALID_TRANSITIONS).toBeDefined();
+      expect(Object.isFrozen(VALID_TRANSITIONS)).toBe(true);
+
+      expect(VALID_TRANSITIONS[PAYMENT_STATUS.CREATED]).toEqual(['PENDING', 'SUCCESS', 'FAILED']);
+      expect(VALID_TRANSITIONS[PAYMENT_STATUS.PENDING]).toEqual(['SUCCESS', 'FAILED']);
+      expect(VALID_TRANSITIONS[PAYMENT_STATUS.SUCCESS]).toEqual(['REFUND_PENDING', 'REFUNDED']);
+      expect(VALID_TRANSITIONS[PAYMENT_STATUS.FAILED]).toEqual([]);
+      expect(VALID_TRANSITIONS[PAYMENT_STATUS.REFUND_PENDING]).toEqual(['REFUNDED', 'SUCCESS']);
+      expect(VALID_TRANSITIONS[PAYMENT_STATUS.REFUNDED]).toEqual([]);
     });
   });
 });

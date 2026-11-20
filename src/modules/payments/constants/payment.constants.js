@@ -72,6 +72,37 @@ const HDFC_WEBHOOK_EVENTS = Object.freeze({
 
 const DEFAULT_CURRENCY = 'INR';
 
+/**
+ * State machine for payment status transitions.
+ * Maps each status to the set of statuses it can legally transition to.
+ * Enforces the Single Source of Truth for lifecycle transitions across:
+ * - Payment order initiation
+ * - Bank callback redirect
+ * - S2S Webhook processing
+ * - Admin manual sync and refunds
+ */
+const VALID_TRANSITIONS = Object.freeze({
+  [PAYMENT_STATUS.CREATED]: Object.freeze([
+    PAYMENT_STATUS.PENDING,
+    PAYMENT_STATUS.SUCCESS,
+    PAYMENT_STATUS.FAILED,
+  ]),
+  [PAYMENT_STATUS.PENDING]: Object.freeze([
+    PAYMENT_STATUS.SUCCESS,
+    PAYMENT_STATUS.FAILED,
+  ]),
+  [PAYMENT_STATUS.SUCCESS]: Object.freeze([
+    PAYMENT_STATUS.REFUND_PENDING,
+    PAYMENT_STATUS.REFUNDED,
+  ]),
+  [PAYMENT_STATUS.FAILED]: Object.freeze([]),
+  [PAYMENT_STATUS.REFUND_PENDING]: Object.freeze([
+    PAYMENT_STATUS.REFUNDED,
+    PAYMENT_STATUS.SUCCESS,
+  ]),
+  [PAYMENT_STATUS.REFUNDED]: Object.freeze([]),
+});
+
 module.exports = {
   PAYMENT_STATUS,
   PAYMENT_PROVIDERS,
@@ -80,4 +111,5 @@ module.exports = {
   TERMINAL_FAILURES,
   HDFC_WEBHOOK_EVENTS,
   DEFAULT_CURRENCY,
+  VALID_TRANSITIONS,
 };
