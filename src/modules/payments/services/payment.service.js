@@ -1,0 +1,318 @@
+'use strict';
+
+const { prisma: defaultPrisma } = require('../../../database');
+const { hdfcProvider: defaultHdfcProvider } = require('../providers/hdfc.provider');
+const { paymentStateService: defaultPaymentStateService } = require('./payment-state.service');
+const defaultAppConfig = require('../../../config');
+const logger = require('../../../libs/logger');
+const ApiError = require('../../../utils/ApiError');
+const {
+  PAYMENT_STATUS,
+  PAYMENT_PROVIDERS,
+  SESSION_EXPIRY_MS,
+  DEFAULT_CURRENCY,
+} = require('../constants/payment.constants');
+const { ENROLLMENT_STATUS } = require('../../../common/constants');
+
+/**
+ * PaymentService
+ * Manages order initiation, session lifecycle, idempotency checks, and checkout envelopes.
+ * Adheres strictly to SOLID, DRY, and secure payment handling best practices.
+ */
+class PaymentService {
+  /**
+   * @param {Object} [deps] - Injected dependencies
+   * @param {Object} [deps.prismaClient]
+   * @param {Object} [deps.hdfcClient]
+   * @param {Object} [deps.stateService]
+   * @param {Object} [deps.appConfig]
+   */
+  constructor({
+    prismaClient = defaultPrisma,
+    hdfcClient = defaultHdfcProvider,
+    stateService = defaultPaymentStateService,
+    appConfig = defaultAppConfig,
+  } = {}) {
+    this.prisma = prismaClient;
+    this.hdfc = hdfcClient;
+    this.paymentState = stateService;
+    this.config = appConfig;
+  }
+
+  /**
+   * Generates a unique, concise order identifier strictly under 40 characters
+   * as required by Juspay / HDFC SmartGateway specification.
+   *
+   * @param {string} enrollmentId
+   * @returns {string} e.g. ORD_ENR_1a2b3c4d_172000_xy9z (approx 28 characters)
+   */
+  generateOrderId(enrollmentId) {
+    const cleanId = String(enrollmentId || '').replace(/[^a-zA-Z0-9]/g, '').slice(-8);
+    const ts = Date.now().toString().slice(-6);
+    const rand = Math.random().toString(36).substring(2, 6);
+    return `ORD_ENR_${cleanId}_${ts}_${rand}`;
+  }
+
+  /**
+   * Builds the standard checkout envelope returned to the client.
+   *
+   * @param {Object} payment - Prisma payment record
+   * @param {Object} enrollment - Enrollment record with plan details
+   * @param {Object} user - User record initiating checkout
+   * @returns {Object}
+   */
+  formatCheckoutResponse(payment, enrollment, user) {
+    const desigName = enrollment.plan?.designation?.name || 'Internship';
+    const duration = enrollment.plan?.durationMonths || 1;
+
+    return {
+      paymentId: payment.id,
+      orderId: payment.orderId,
+      provider: payment.provider,
+      amount: payment.amount,
+      currency: payment.currency,
+      status: payment.status,
+      payment_url: payment.paymentUrl || null,
+      paymentUrl: payment.paymentUrl || null,
+      checkoutData: {
+        orderId: payment.orderId,
+        amount: payment.amount,
+        currency: payment.currency,
+        merchantName: 'Innov8 Internship Portal',
+        description: `${desigName} - ${duration} Month${duration > 1 ? 's' : ''}`,
+        paymentUrl: payment.paymentUrl || null,
+        prefill: {
+          name: user.name || '',
+          email: user.email || '',
+          contact: user.phone || '',
+        },
+      },
+    };
+  }
+
+  /**
+   * Initiates a payment order with anti-tampering price calculation and 12-minute session reuse.
+   *
+   * @param {Object} params
+   * @param {string} params.enrollmentId - UUID of the target enrollment
+   * @param {Object} params.user - Authenticated user payload (req.user)
+   * @param {string} [params.preferredProvider] - Optional gateway provider override
+   * @returns {Promise<Object>} Formatted checkout response
+   */
+  async createOrder({ enrollmentId, user, preferredProvider = null }) {
+    if (!enrollmentId || typeof enrollmentId !== 'string' || !enrollmentId.trim()) {
+      throw ApiError.validationError([
+        { field: 'enrollmentId', message: 'Enrollment is required.' },
+      ]);
+    }
+
+    if (!user || !user.id) {
+      throw ApiError.unauthorized('UNAUTHENTICATED', 'Authentication required.');
+    }
+
+    // 1. Fetch enrollment with plan and user relations
+    const enrollment = await this.prisma.enrollment.findUnique({
+      where: { id: String(enrollmentId).trim() },
+      include: {
+        plan: {
+          include: {
+            designation: true,
+            domain: true,
+          },
+        },
+        user: true,
+      },
+    });
+
+    if (!enrollment) {
+      throw ApiError.notFound('Enrollment not found.');
+    }
+
+    // 2. Ownership check
+    if (enrollment.userId !== user.id) {
+      throw ApiError.forbidden('FORBIDDEN', 'You can only pay for your own enrollments.');
+    }
+
+    // 3. SD3: Unverified users cannot pay
+    if (!user.emailVerified) {
+      throw ApiError.forbidden('EMAIL_NOT_VERIFIED', 'Verify your email address before paying.');
+    }
+
+    // 4. SD5: Must accept latest terms
+    const latestTerms = await this.prisma.termsVersion.findFirst({
+      orderBy: { version: 'desc' },
+    });
+    if (latestTerms) {
+      const acceptance = await this.prisma.termsAcceptance.findFirst({
+        where: {
+          enrollmentId: enrollment.id,
+          termsVersion: latestTerms.version,
+        },
+      });
+      if (!acceptance) {
+        throw ApiError.unprocessable(
+          'TERMS_NOT_ACCEPTED',
+          'Accept the latest terms and conditions before paying.'
+        );
+      }
+    }
+
+    // 5. Status check: Only PENDING_PAYMENT enrollments can be paid
+    if (enrollment.status !== ENROLLMENT_STATUS.PENDING_PAYMENT) {
+      throw ApiError.conflict('ALREADY_PAID', 'This enrollment has already been paid.');
+    }
+
+    // 6. Check if an already successful payment exists for this enrollment
+    const existingSuccess = await this.prisma.payment.findFirst({
+      where: {
+        enrollmentId: enrollment.id,
+        status: PAYMENT_STATUS.SUCCESS,
+      },
+    });
+    if (existingSuccess) {
+      throw ApiError.conflict('ALREADY_PAID', 'This enrollment has already been paid.');
+    }
+
+    // 7. Anti-tampering price calculation: Read directly from server snapshot in paise
+    const snapshot = enrollment.priceSnapshot || {};
+    const amountInPaise = Number(snapshot.payableAmount);
+    if (!amountInPaise || isNaN(amountInPaise) || amountInPaise <= 0) {
+      throw ApiError.badRequest('INVALID_AMOUNT', 'Invalid enrollment payable amount.');
+    }
+    const currency = snapshot.currency || DEFAULT_CURRENCY;
+
+    // 8. PAY-09 Idempotency: Reuse active fresh session if created within 12 minutes
+    const sessionExpiryThreshold = new Date(Date.now() - SESSION_EXPIRY_MS);
+    const activeFreshPayment = await this.prisma.payment.findFirst({
+      where: {
+        enrollmentId: enrollment.id,
+        status: PAYMENT_STATUS.CREATED,
+        createdAt: { gt: sessionExpiryThreshold },
+        paymentUrl: { not: null },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (activeFreshPayment && activeFreshPayment.paymentUrl) {
+      logger.info(
+        `[PaymentService] Reusing active fresh payment session (${activeFreshPayment.orderId}) for enrollment ${enrollment.id}`
+      );
+      return this.formatCheckoutResponse(activeFreshPayment, enrollment, user);
+    }
+
+    // 9. Determine gateway provider
+    let provider = preferredProvider;
+    if (!provider) {
+      provider = this.hdfc.isConfigured ? PAYMENT_PROVIDERS.HDFC : PAYMENT_PROVIDERS.MOCK;
+    }
+
+    const orderId = this.generateOrderId(enrollment.id);
+
+    // 10. Handle HDFC SmartGateway Provider
+    if (provider === PAYMENT_PROVIDERS.HDFC) {
+      const amountInRupees = Number((amountInPaise / 100).toFixed(2));
+      const apiPrefix = this.config.server?.apiPrefix || '/api/v1';
+      const baseUrl = this.config.apiBaseUrl || 'http://localhost:5000';
+      const returnUrl = `${baseUrl}${apiPrefix}/payments/handle-return`;
+      const desigName = enrollment.plan?.designation?.name || 'Internship';
+
+      const sessionPayload = {
+        order_id: orderId,
+        amount: amountInRupees,
+        currency,
+        customer_id: String(user.id),
+        customer_email: user.email,
+        customer_phone: user.phone || '9999999999',
+        action: 'paymentPage',
+        return_url: returnUrl,
+        description: `Internship Enrollment: ${desigName}`,
+        metadata: {
+          enrollmentId: enrollment.id,
+          userId: user.id,
+        },
+      };
+
+      const sessionResponse = await this.hdfc.createSession(sessionPayload);
+      const paymentUrl = sessionResponse.payment_links?.web || sessionResponse.payment_url || null;
+      const hdfcSessionId = sessionResponse.id || null;
+      const expiresAt = new Date(Date.now() + SESSION_EXPIRY_MS);
+
+      const payment = await this.prisma.payment.create({
+        data: {
+          enrollmentId: enrollment.id,
+          userId: user.id,
+          orderId,
+          hdfcOrderId: orderId,
+          hdfcSessionId,
+          paymentUrl,
+          provider: PAYMENT_PROVIDERS.HDFC,
+          amount: amountInPaise,
+          currency,
+          status: PAYMENT_STATUS.CREATED,
+          expiresAt,
+        },
+      });
+
+      await this.prisma.paymentEvent.create({
+        data: {
+          paymentId: payment.id,
+          eventId: `${orderId}_created`,
+          type: 'payment.created',
+          payload: {
+            orderId,
+            amount: amountInPaise,
+            currency,
+            sessionId: hdfcSessionId,
+            provider: PAYMENT_PROVIDERS.HDFC,
+          },
+        },
+      });
+
+      logger.info(
+        `[PaymentService] HDFC Payment order created: ${orderId} (Session: ${hdfcSessionId})`
+      );
+
+      return this.formatCheckoutResponse(payment, enrollment, user);
+    }
+
+    // 11. Handle Mock Provider (Local sandbox / tests fallback)
+    const expiresAt = new Date(Date.now() + SESSION_EXPIRY_MS);
+    const payment = await this.prisma.payment.create({
+      data: {
+        enrollmentId: enrollment.id,
+        userId: user.id,
+        orderId,
+        provider: PAYMENT_PROVIDERS.MOCK,
+        amount: amountInPaise,
+        currency,
+        status: PAYMENT_STATUS.CREATED,
+        expiresAt,
+      },
+    });
+
+    await this.prisma.paymentEvent.create({
+      data: {
+        paymentId: payment.id,
+        eventId: `${orderId}_created`,
+        type: 'payment.created',
+        payload: {
+          orderId,
+          amount: amountInPaise,
+          currency,
+          provider: PAYMENT_PROVIDERS.MOCK,
+        },
+      },
+    });
+
+    logger.info(`[PaymentService] Mock Payment order created: ${orderId}`);
+
+    return this.formatCheckoutResponse(payment, enrollment, user);
+  }
+}
+
+const paymentService = new PaymentService();
+
+module.exports = {
+  PaymentService,
+  paymentService,
+};

@@ -27,6 +27,7 @@ const certificateRoutes = require('./modules/certificates/certificates.routes');
 const trainerRoutes = require('./modules/trainer/trainer.routes');
 const adminRoutes = require('./modules/admin/admin.routes');
 const scheduleRoutes = require('./modules/schedule/schedule.routes');
+const paymentRoutes = require('./modules/payments/payments.routes');
 
 const app = express();
 
@@ -99,6 +100,7 @@ app.use(`${api}/certificates`, certificateRoutes);
 app.use(`${api}/trainer`, trainerRoutes);
 app.use(`${api}/admin`, adminRoutes);
 app.use(api, scheduleRoutes);
+app.use(`${api}/payments`, paymentRoutes);
 
 // ─── 404 catch-all ───────────────────────────────────────────────────────────
 app.use(notFoundHandler);

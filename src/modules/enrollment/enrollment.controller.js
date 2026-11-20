@@ -21,6 +21,7 @@ const {
 } = require('../../common/constants');
 const { sendPaymentSuccessEmail } = require('../../libs/email');
 const logger = require('../../libs/logger');
+const { paymentService } = require('../payments/services/payment.service');
 
 const QUOTE_TTL_HOURS = 24;
 
@@ -448,95 +449,13 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
 // ─── Payment Handlers ────────────────────────────────────────────────────────
 
 const createPaymentOrder = asyncHandler(async (req, res) => {
-  const { enrollmentId } = req.body;
-  if (!enrollmentId) {
-    throw ApiError.validationError([{ field: 'enrollmentId', message: 'Enrollment is required.' }]);
-  }
-
-  const enrollment = await prisma.enrollment.findUnique({
-    where: { id: String(enrollmentId).trim() },
-    include: { plan: { include: { designation: true, domain: true } } },
+  const result = await paymentService.createOrder({
+    enrollmentId: req.body.enrollmentId,
+    user: req.user,
+    preferredProvider: req.body.provider,
   });
 
-  if (!enrollment) throw ApiError.notFound('Enrollment not found.');
-  if (enrollment.userId !== req.user.id) {
-    throw ApiError.forbidden('FORBIDDEN', 'You can only pay for your own enrollments.');
-  }
-
-  // SD3: Unverified users cannot pay
-  if (!req.user.emailVerified) {
-    throw ApiError.forbidden('EMAIL_NOT_VERIFIED', 'Verify your email address before paying.');
-  }
-
-  // SD5: Must accept latest terms
-  const latestTerms = await prisma.termsVersion.findFirst({
-    orderBy: { version: 'desc' },
-  });
-  if (latestTerms) {
-    const acceptance = await prisma.termsAcceptance.findFirst({
-      where: {
-        enrollmentId: enrollment.id,
-        termsVersion: latestTerms.version,
-      },
-    });
-    if (!acceptance) {
-      throw ApiError.unprocessable(
-        'TERMS_NOT_ACCEPTED',
-        'Accept the latest terms and conditions before paying.',
-      );
-    }
-  }
-
-  if (enrollment.status !== ENROLLMENT_STATUS.PENDING_PAYMENT) {
-    throw ApiError.conflict('ALREADY_PAID', 'This enrollment has already been paid.');
-  }
-
-  const snapshot = enrollment.priceSnapshot || {};
-  const amount = Number(snapshot.payableAmount);
-  const currency = snapshot.currency || 'INR';
-
-  const orderId = `order_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-
-  const payment = await prisma.payment.create({
-    data: {
-      enrollmentId: enrollment.id,
-      userId: req.user.id,
-      orderId,
-      provider: 'mock',
-      amount,
-      currency,
-      status: PAYMENT_STATUS.CREATED,
-    },
-  });
-
-  await prisma.paymentEvent.create({
-    data: {
-      paymentId: payment.id,
-      eventId: `${orderId}_created`,
-      type: 'payment.created',
-      payload: { orderId, amount, currency },
-    },
-  });
-
-  const desigName = enrollment.plan?.designation?.name || 'Internship';
-  const duration = enrollment.plan?.durationMonths || 1;
-
-  created(res, {
-    paymentId: payment.id,
-    orderId: payment.orderId,
-    provider: payment.provider,
-    amount: payment.amount,
-    currency: payment.currency,
-    status: payment.status,
-    checkoutData: {
-      orderId: payment.orderId,
-      amount: payment.amount,
-      currency: payment.currency,
-      merchantName: 'Innov8 Internship Portal',
-      description: `${desigName} - ${duration} Months`,
-      prefill: { name: req.user.name, email: req.user.email },
-    },
-  });
+  created(res, result);
 });
 
 async function activateEnrollmentEngine(enrollmentId) {
