@@ -274,6 +274,134 @@ class HdfcProvider {
       return false;
     }
   }
+
+  /**
+   * Retrieves order status and transaction metadata directly from HDFC SmartGateway.
+   *
+   * @param {string} orderId - Merchant order ID
+   * @returns {Promise<{id: string, order_id: string, amount: number, currency: string, status: string, payment_method: string|null, payment_method_type: string|null, bank_error_message: string|null, raw: Object}>}
+   */
+  async getOrder(orderId) {
+    this.ensureConfigured();
+
+    if (typeof orderId !== 'string') {
+      throw new Error('orderId is required and must be a string');
+    }
+
+    const trimmedOrderId = orderId.trim();
+    if (!trimmedOrderId) {
+      throw new Error('orderId cannot be empty');
+    }
+
+    try {
+      logger.info(`[HDFC Provider] Querying order status for order: ${trimmedOrderId}`);
+      const response = await this.client.get(`/orders/${encodeURIComponent(trimmedOrderId)}`);
+      const data = response.data || {};
+
+      logger.info(`[HDFC Provider] Order status retrieved: ${trimmedOrderId} -> ${data.status}`);
+
+      return {
+        id: data.id,
+        order_id: data.order_id,
+        amount: data.amount,
+        currency: data.currency || 'INR',
+        status: data.status,
+        payment_method: data.payment_method || data.payment_method_type || null,
+        payment_method_type: data.payment_method_type || null,
+        bank_error_message: data.bank_error_message || data.error_message || null,
+        raw: data,
+      };
+    } catch (error) {
+      const errorResponse = error.response?.data;
+      const status = error.response?.status;
+      const detail =
+        errorResponse?.error_message ||
+        errorResponse?.message ||
+        errorResponse?.error ||
+        error.message ||
+        'Failed to retrieve HDFC order status';
+
+      logger.error(`[HDFC Provider] Get order failed (HTTP ${status || 'Network'}): ${detail}`, {
+        orderId: trimmedOrderId,
+        errorResponse,
+      });
+
+      const normalizedError = new Error(`HDFC Get Order Error: ${detail}`);
+      normalizedError.statusCode = status || 502;
+      normalizedError.raw = errorResponse;
+      throw normalizedError;
+    }
+  }
+
+  /**
+   * Initiates a refund for a charged order via HDFC SmartGateway.
+   *
+   * @param {string} orderId - Merchant order ID
+   * @param {number} amount - Refund amount in major currency units (e.g. 500.00)
+   * @param {string} [reason] - Reason for refund (e.g. 'Student requested refund')
+   * @returns {Promise<{id: string, status: string, amount: number, order_id: string, ref_id: string, raw: Object}>}
+   */
+  async refund(orderId, amount, reason) {
+    this.ensureConfigured();
+
+    if (typeof orderId !== 'string') {
+      throw new Error('orderId is required and must be a string');
+    }
+
+    const trimmedOrderId = orderId.trim();
+    if (!trimmedOrderId) {
+      throw new Error('orderId cannot be empty');
+    }
+
+    if (typeof amount !== 'number' || amount <= 0 || isNaN(amount)) {
+      throw new Error('amount must be a positive number in major currency units');
+    }
+
+    const uniqueRequestId = `ref_${Date.now()}_${trimmedOrderId.slice(-8)}`;
+    const refundPayload = {
+      order_id: trimmedOrderId,
+      amount: Number(amount.toFixed(2)),
+      unique_request_id: uniqueRequestId,
+      reason: reason || 'Internship enrollment refund',
+    };
+
+    try {
+      logger.info(`[HDFC Provider] Initiating refund for order: ${trimmedOrderId}, amount: ₹${refundPayload.amount}`);
+      const response = await this.client.post('/refunds', refundPayload);
+      const data = response.data || {};
+
+      logger.info(`[HDFC Provider] Refund response received for order: ${trimmedOrderId}, status: ${data.status}, refund_id: ${data.id}`);
+
+      return {
+        id: data.id,
+        status: data.status,
+        amount: data.amount,
+        order_id: data.order_id,
+        ref_id: data.ref_id || uniqueRequestId,
+        raw: data,
+      };
+    } catch (error) {
+      const errorResponse = error.response?.data;
+      const status = error.response?.status;
+      const detail =
+        errorResponse?.error_message ||
+        errorResponse?.message ||
+        errorResponse?.error ||
+        error.message ||
+        'Failed to initiate HDFC refund';
+
+      logger.error(`[HDFC Provider] Refund failed (HTTP ${status || 'Network'}): ${detail}`, {
+        orderId: trimmedOrderId,
+        refundPayload,
+        errorResponse,
+      });
+
+      const normalizedError = new Error(`HDFC Refund Error: ${detail}`);
+      normalizedError.statusCode = status || 502;
+      normalizedError.raw = errorResponse;
+      throw normalizedError;
+    }
+  }
 }
 
 // Export singleton configured from central config, as well as the class definition for DI/testing

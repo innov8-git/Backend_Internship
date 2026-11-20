@@ -298,4 +298,130 @@ describe('Unit: HdfcProvider REST Client (PAY-04)', () => {
       expect(unconfigured.verifySignature(sampleParams, 'any_signature')).toBe(false);
     });
   });
+
+  describe('Order Query (getOrder) (PAY-06)', () => {
+    it('should validate orderId requirement', async () => {
+      await expect(defaultProvider.getOrder(null)).rejects.toThrow('orderId is required');
+      await expect(defaultProvider.getOrder('')).rejects.toThrow('orderId cannot be empty');
+      await expect(defaultProvider.getOrder(12345)).rejects.toThrow('orderId is required');
+    });
+
+    it('should query /orders/:orderId and return normalized order state', async () => {
+      const mockGet = jest.fn().mockResolvedValue({
+        data: {
+          id: 'ord_hdfc_999',
+          order_id: 'ORD_ENR_TEST_01',
+          amount: 500,
+          currency: 'INR',
+          status: 'CHARGED',
+          payment_method: 'UPI',
+          payment_method_type: 'UPI_COLLECT',
+        },
+      });
+
+      const provider = new HdfcProvider({
+        clientId: 'SG4725',
+        apiKey: 'TEST_API_KEY',
+        responseKey: 'TEST_RESP_KEY',
+        httpClient: { get: mockGet },
+      });
+
+      const order = await provider.getOrder('ORD_ENR_TEST_01');
+
+      expect(mockGet).toHaveBeenCalledWith('/orders/ORD_ENR_TEST_01');
+      expect(order.id).toBe('ord_hdfc_999');
+      expect(order.order_id).toBe('ORD_ENR_TEST_01');
+      expect(order.status).toBe('CHARGED');
+      expect(order.amount).toBe(500);
+      expect(order.payment_method).toBe('UPI');
+    });
+
+    it('should normalize 404 order not found error from gateway', async () => {
+      const mockGet = jest.fn().mockRejectedValue({
+        response: {
+          status: 404,
+          data: {
+            error_code: 'ORDER_NOT_FOUND',
+            message: 'Order does not exist',
+          },
+        },
+      });
+
+      const provider = new HdfcProvider({
+        clientId: 'SG4725',
+        apiKey: 'TEST_API_KEY',
+        responseKey: 'TEST_RESP_KEY',
+        httpClient: { get: mockGet },
+      });
+
+      await expect(provider.getOrder('NON_EXISTENT_ORDER')).rejects.toThrow('HDFC Get Order Error: Order does not exist');
+    });
+  });
+
+  describe('Refund Management (refund) (PAY-06)', () => {
+    it('should validate refund parameters', async () => {
+      await expect(defaultProvider.refund('', 100)).rejects.toThrow('orderId cannot be empty');
+      await expect(defaultProvider.refund('ORD_1', 0)).rejects.toThrow('amount must be a positive number');
+      await expect(defaultProvider.refund('ORD_1', -50)).rejects.toThrow('amount must be a positive number');
+      await expect(defaultProvider.refund('ORD_1', 'not-a-number')).rejects.toThrow('amount must be a positive number');
+    });
+
+    it('should post to /refunds with formatted major amount and return normalized result', async () => {
+      const mockPost = jest.fn().mockResolvedValue({
+        data: {
+          id: 'ref_hdfc_001',
+          status: 'SUCCESS',
+          amount: 250.5,
+          order_id: 'ORD_ENR_TEST_01',
+          ref_id: 'ref_req_123',
+        },
+      });
+
+      const provider = new HdfcProvider({
+        clientId: 'SG4725',
+        apiKey: 'TEST_API_KEY',
+        responseKey: 'TEST_RESP_KEY',
+        httpClient: { post: mockPost },
+      });
+
+      const result = await provider.refund('ORD_ENR_TEST_01', 250.5, 'Student cancellation');
+
+      expect(mockPost).toHaveBeenCalledTimes(1);
+      const [endpoint, payload] = mockPost.mock.calls[0];
+
+      expect(endpoint).toBe('/refunds');
+      expect(payload.order_id).toBe('ORD_ENR_TEST_01');
+      expect(payload.amount).toBe(250.5);
+      expect(payload.reason).toBe('Student cancellation');
+      expect(payload.unique_request_id).toMatch(/^ref_\d+_/);
+
+      expect(result.id).toBe('ref_hdfc_001');
+      expect(result.status).toBe('SUCCESS');
+      expect(result.amount).toBe(250.5);
+      expect(result.order_id).toBe('ORD_ENR_TEST_01');
+    });
+
+    it('should normalize refund gateway decline error', async () => {
+      const mockPost = jest.fn().mockRejectedValue({
+        response: {
+          status: 400,
+          data: {
+            error_code: 'REFUND_NOT_ALLOWED',
+            error_message: 'Refund amount exceeds captured amount',
+          },
+        },
+      });
+
+      const provider = new HdfcProvider({
+        clientId: 'SG4725',
+        apiKey: 'TEST_API_KEY',
+        responseKey: 'TEST_RESP_KEY',
+        httpClient: { post: mockPost },
+      });
+
+      await expect(provider.refund('ORD_EXCEEDED', 99999)).rejects.toThrow(
+        'HDFC Refund Error: Refund amount exceeds captured amount',
+      );
+    });
+  });
 });
