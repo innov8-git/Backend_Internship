@@ -94,6 +94,17 @@ const config = Object.freeze({
   },
 
   clientUrl: env.CLIENT_URL,
+  apiBaseUrl: env.API_BASE_URL,
+
+  hdfc: Object.freeze({
+    baseUrl: env.HDFC_BASE_URL,
+    clientId: env.HDFC_CLIENT_ID,
+    apiKey: env.HDFC_API_KEY,
+    responseKey: env.HDFC_RESPONSE_KEY,
+    webhookUser: env.HDFC_WEBHOOK_USER,
+    webhookPass: env.HDFC_WEBHOOK_PASS,
+    expiryHours: env.PAYMENT_EXPIRY_HOURS,
+  }),
 });
 
 module.exports = config;
