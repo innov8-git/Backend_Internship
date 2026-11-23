@@ -4,6 +4,7 @@ const { asyncHandler, created, ok, ApiError } = require('../../utils');
 const logger = require('../../libs/logger');
 const { paymentService } = require('./services/payment.service');
 const { webhookService } = require('./services/webhook.service');
+const { receiptService } = require('./services/receipt.service');
 
 /**
  * Payments Controller
@@ -73,8 +74,26 @@ const handleWebhook = asyncHandler(async (req, res) => {
   return res.status(200).json({ received: true });
 });
 
+/**
+ * GET /api/v1/payments/:id/receipt
+ * Downloads the PDF tax receipt for a successful payment.
+ * Access restricted to payment owner or ADMIN.
+ */
+const downloadReceipt = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+
+  const result = await receiptService.generateReceipt(id, req.user);
+
+  res.setHeader('Content-Type', result.contentType || 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
+  res.setHeader('Content-Length', result.buffer.length);
+
+  return res.end(result.buffer);
+});
+
 module.exports = {
   createPaymentOrder,
   handleReturn,
   handleWebhook,
+  downloadReceipt,
 };

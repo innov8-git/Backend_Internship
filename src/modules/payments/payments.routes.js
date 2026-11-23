@@ -26,4 +26,8 @@ router.post('/handle-return', paymentsController.handleReturn);
 router.post('/webhook', hdfcWebhookGuard, paymentsController.handleWebhook);
 router.post('/webhook/hdfc', hdfcWebhookGuard, paymentsController.handleWebhook);
 
+// Payment Receipt Download (PAY-15)
+// Protected endpoint: student owner or ADMIN
+router.get('/:id/receipt', authenticate, paymentsController.downloadReceipt);
+
 module.exports = router;
