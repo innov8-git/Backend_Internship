@@ -19,9 +19,9 @@ const {
   TEAM_STATUS,
   MEMBER_STATUS,
 } = require('../../common/constants');
-const { sendPaymentSuccessEmail } = require('../../libs/email');
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
+const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
 
 const QUOTE_TTL_HOURS = 24;
 
@@ -457,107 +457,6 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
 
   created(res, result);
 });
-
-async function activateEnrollmentEngine(enrollmentId) {
-  const enrollment = await prisma.enrollment.findUnique({
-    where: { id: enrollmentId },
-    include: { plan: true, user: true },
-  });
-  if (!enrollment || enrollment.status !== ENROLLMENT_STATUS.PENDING_PAYMENT) return enrollment;
-
-  let template = null;
-  if (enrollment.scheduleTemplateId) {
-    template = await prisma.scheduleTemplate.findUnique({
-      where: { id: enrollment.scheduleTemplateId },
-    });
-  }
-  if (!template && enrollment.plan) {
-    template = await prisma.scheduleTemplate.findFirst({
-      where: {
-        designationId: enrollment.plan.designationId,
-        domainId: enrollment.plan.domainId,
-        durationMonths: enrollment.plan.durationMonths,
-        status: SCHEDULE_STATUS.PUBLISHED,
-      },
-      orderBy: { version: 'desc' },
-    });
-  }
-
-  const updatedEnrollment = await prisma.enrollment.update({
-    where: { id: enrollmentId },
-    data: {
-      status: ENROLLMENT_STATUS.ACTIVE,
-      paymentStatus: PAYMENT_STATUS.SUCCESS,
-      activatedAt: new Date(),
-      scheduleTemplateId: template ? template.id : enrollment.scheduleTemplateId,
-      scheduleVersion: template ? template.version : enrollment.scheduleVersion,
-    },
-  });
-
-  // Create progress records for tasks
-  if (template) {
-    const tasks = await prisma.taskDefinition.findMany({
-      where: { templateId: template.id },
-      orderBy: { sequence: 'asc' },
-    });
-
-    const templateTaskIds = new Set(tasks.map((t) => t.id));
-
-    for (const task of tasks) {
-      let prerequisites = [];
-      if (task.prerequisiteTaskIds) {
-        prerequisites = Array.isArray(task.prerequisiteTaskIds)
-          ? task.prerequisiteTaskIds
-          : JSON.parse(task.prerequisiteTaskIds || '[]');
-      }
-      const validPrereqs = prerequisites.filter((pid) => templateTaskIds.has(pid));
-      const initialStatus = validPrereqs.length > 0 ? TASK_STATUS.LOCKED : TASK_STATUS.AVAILABLE;
-
-      const existingProgress = await prisma.taskProgress.findFirst({
-        where: {
-          enrollmentId: enrollment.id,
-          taskId: task.id,
-        },
-      });
-
-      if (!existingProgress) {
-        await prisma.taskProgress.create({
-          data: {
-            enrollmentId: enrollment.id,
-            teamId: enrollment.teamId || null,
-            taskId: task.id,
-            status: initialStatus,
-          },
-        });
-      }
-    }
-  }
-
-  // If team enrollment, check and activate team
-  if (enrollment.teamId) {
-    await prisma.team.update({
-      where: { id: enrollment.teamId },
-      data: { status: TEAM_STATUS.ACTIVE },
-    });
-  }
-
-  // Queue / Send payment success email
-  if (enrollment.user) {
-    try {
-      const snap = enrollment.priceSnapshot || {};
-      await sendPaymentSuccessEmail(
-        enrollment.user.email,
-        enrollment.user.name,
-        enrollment.id,
-        snap.payableAmount ? (snap.payableAmount / 100).toFixed(2) : '0',
-      );
-    } catch (err) {
-      logger.warn('Failed to send payment success email:', err.message);
-    }
-  }
-
-  return updatedEnrollment;
-}
 
 const completeMockPayment = asyncHandler(async (req, res) => {
   const { orderId, outcome } = req.body;
