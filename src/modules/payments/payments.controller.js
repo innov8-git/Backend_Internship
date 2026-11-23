@@ -1,6 +1,7 @@
 'use strict';
 
 const { asyncHandler, created, ok, ApiError } = require('../../utils');
+const logger = require('../../libs/logger');
 const { paymentService } = require('./services/payment.service');
 
 /**
@@ -37,7 +38,39 @@ const handleReturn = asyncHandler(async (req, res) => {
   return res.redirect(result.redirectUrl);
 });
 
+/**
+ * POST /api/v1/payments/webhook
+ * POST /api/v1/payments/webhook/hdfc
+ * Ingestion endpoint for HDFC SmartGateway server-to-server webhooks.
+ * Guarded by hdfcWebhookGuard (Basic Auth).
+ * Responds immediately with HTTP 200 { received: true } to meet gateway webhook SLA (< 5s).
+ */
+const handleWebhook = asyncHandler(async (req, res) => {
+  const eventName = req.body?.event_name || req.body?.event;
+  const orderId =
+    req.body?.content?.order?.order_id ||
+    req.body?.data?.order?.order_id ||
+    req.body?.order_id;
+
+  logger.info('[PaymentsController] Received HDFC webhook event:', {
+    event: eventName,
+    orderId,
+  });
+
+  // Hook point for asynchronous deduplication & queue processing (PAY-12)
+  if (typeof paymentService.processWebhookAsync === 'function') {
+    setImmediate(() => {
+      paymentService.processWebhookAsync(req.body).catch((err) => {
+        logger.error('[PaymentsController] Asynchronous webhook processing error:', err.message);
+      });
+    });
+  }
+
+  return res.status(200).json({ received: true });
+});
+
 module.exports = {
   createPaymentOrder,
   handleReturn,
+  handleWebhook,
 };

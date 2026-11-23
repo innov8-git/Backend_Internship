@@ -2,6 +2,7 @@
 
 const { Router } = require('express');
 const paymentsController = require('./payments.controller');
+const { hdfcWebhookGuard } = require('./guards/hdfc-webhook.guard');
 const { authenticate, authorize } = require('../../common/guards');
 const { ROLES } = require('../../common/constants');
 
@@ -19,5 +20,10 @@ router.post(
 // Public callback landing endpoints from HDFC SmartGateway
 router.get('/handle-return', paymentsController.handleReturn);
 router.post('/handle-return', paymentsController.handleReturn);
+
+// Server-to-Server Webhook Ingestion (PAY-11)
+// Protected by Basic Authentication guard
+router.post('/webhook', hdfcWebhookGuard, paymentsController.handleWebhook);
+router.post('/webhook/hdfc', hdfcWebhookGuard, paymentsController.handleWebhook);
 
 module.exports = router;
