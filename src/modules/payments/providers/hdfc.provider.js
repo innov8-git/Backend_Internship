@@ -407,5 +407,6 @@ class HdfcProvider {
 // Export singleton configured from central config, as well as the class definition for DI/testing
 const defaultProvider = new HdfcProvider();
 defaultProvider.HdfcProvider = HdfcProvider;
+defaultProvider.hdfcProvider = defaultProvider;
 
 module.exports = defaultProvider;
