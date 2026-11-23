@@ -24,6 +24,20 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
   created(res, result);
 });
 
+/**
+ * GET & POST /api/v1/payments/handle-return
+ * Handles the browser redirection from HDFC SmartGateway after user payment attempt.
+ * Verifies transaction state with bank server-to-server and redirects student to status page.
+ */
+const handleReturn = asyncHandler(async (req, res) => {
+  const data = req.method === 'POST' ? { ...req.query, ...req.body } : req.query;
+
+  const result = await paymentService.handleReturn(data);
+
+  return res.redirect(result.redirectUrl);
+});
+
 module.exports = {
   createPaymentOrder,
+  handleReturn,
 };

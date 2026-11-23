@@ -15,4 +15,9 @@ router.post(
   paymentsController.createPaymentOrder
 );
 
+// Bank Redirection Handlers (PAY-10)
+// Public callback landing endpoints from HDFC SmartGateway
+router.get('/handle-return', paymentsController.handleReturn);
+router.post('/handle-return', paymentsController.handleReturn);
+
 module.exports = router;

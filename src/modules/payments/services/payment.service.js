@@ -11,6 +11,8 @@ const {
   PAYMENT_PROVIDERS,
   SESSION_EXPIRY_MS,
   DEFAULT_CURRENCY,
+  HDFC_ORDER_STATUS,
+  TERMINAL_FAILURES,
 } = require('../constants/payment.constants');
 const { ENROLLMENT_STATUS } = require('../../../common/constants');
 
@@ -26,17 +28,20 @@ class PaymentService {
    * @param {Object} [deps.hdfcClient]
    * @param {Object} [deps.stateService]
    * @param {Object} [deps.appConfig]
+   * @param {Function} [deps.activateEnrollmentFn]
    */
   constructor({
     prismaClient = defaultPrisma,
     hdfcClient = defaultHdfcProvider,
     stateService = defaultPaymentStateService,
     appConfig = defaultAppConfig,
+    activateEnrollmentFn = null,
   } = {}) {
     this.prisma = prismaClient;
     this.hdfc = hdfcClient;
     this.paymentState = stateService;
     this.config = appConfig;
+    this.activateEnrollment = activateEnrollmentFn;
   }
 
   /**
@@ -307,6 +312,184 @@ class PaymentService {
     logger.info(`[PaymentService] Mock Payment order created: ${orderId}`);
 
     return this.formatCheckoutResponse(payment, enrollment, user);
+  }
+
+  /**
+   * Processes bank redirection from HDFC SmartGateway (GET or POST callback).
+   * Performs immediate server-to-server verification directly with HDFC Bank,
+   * transitions local payment state atomically via PaymentStateService,
+   * executes post-payment fulfillment on success, and returns the target frontend redirect URL.
+   *
+   * @param {Object} data - Parameters received from bank redirect (req.query or req.body)
+   * @returns {Promise<{ success: boolean, status: string, redirectUrl: string, orderId?: string, enrollmentId?: string }>}
+   */
+  async handleReturn(data = {}) {
+    const rawOrderId = data.order_id || data.orderId || data.orderid || data.id;
+    const clientUrl = this.config.clientUrl || 'http://localhost:5173';
+
+    if (!rawOrderId || typeof rawOrderId !== 'string' || !rawOrderId.trim()) {
+      logger.warn('[PaymentService] handleReturn invoked without valid order identifier', {
+        receivedData: data,
+      });
+      return {
+        success: false,
+        status: PAYMENT_STATUS.FAILED,
+        redirectUrl: `${clientUrl}/payment/status?failed=true&reason=${encodeURIComponent('Missing order identifier')}`,
+      };
+    }
+
+    const cleanOrderId = String(rawOrderId).trim();
+
+    // 1. Fetch payment record
+    const payment = await this.prisma.payment.findFirst({
+      where: {
+        OR: [
+          { hdfcOrderId: cleanOrderId },
+          { orderId: cleanOrderId },
+          { id: cleanOrderId },
+        ],
+      },
+    });
+
+    if (!payment) {
+      logger.error(
+        `[PaymentService] No payment found for bank return redirect with ID: ${cleanOrderId}`
+      );
+      return {
+        success: false,
+        status: PAYMENT_STATUS.FAILED,
+        redirectUrl: `${clientUrl}/payment/status?failed=true&reason=${encodeURIComponent('Order not found')}`,
+      };
+    }
+
+    // 2. Idempotency: If already SUCCESS (e.g. webhook processed earlier)
+    if (payment.status === PAYMENT_STATUS.SUCCESS) {
+      logger.info(
+        `[PaymentService] Payment ${payment.orderId} is already SUCCESS. Returning idempotent redirect.`
+      );
+      return {
+        success: true,
+        status: PAYMENT_STATUS.SUCCESS,
+        orderId: payment.orderId,
+        enrollmentId: payment.enrollmentId,
+        redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&status=SUCCESS`,
+      };
+    }
+
+    // 3. Idempotency: If already in terminal FAILED status
+    if (payment.status === PAYMENT_STATUS.FAILED) {
+      logger.info(
+        `[PaymentService] Payment ${payment.orderId} is already in terminal FAILED status. Returning idempotent redirect.`
+      );
+      const reason = payment.failureReason || 'Payment failed';
+      return {
+        success: false,
+        status: PAYMENT_STATUS.FAILED,
+        orderId: payment.orderId,
+        enrollmentId: payment.enrollmentId,
+        redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&failed=true&reason=${encodeURIComponent(reason)}`,
+      };
+    }
+
+    // 4. Server-to-Server Direct Verification with HDFC SmartGateway
+    let hdfcOrder;
+    try {
+      logger.info(
+        `[PaymentService] Verifying status directly with HDFC gateway for order: ${payment.hdfcOrderId || payment.orderId}`
+      );
+      hdfcOrder = await this.hdfc.getOrder(payment.hdfcOrderId || payment.orderId);
+    } catch (err) {
+      logger.error(
+        `[PaymentService] Bank order query failed for ${payment.orderId}: ${err.message}`
+      );
+      return {
+        success: false,
+        status: PAYMENT_STATUS.PENDING,
+        orderId: payment.orderId,
+        enrollmentId: payment.enrollmentId,
+        redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&pending=true`,
+      };
+    }
+
+    const bankStatus =
+      hdfcOrder && hdfcOrder.status ? String(hdfcOrder.status).toUpperCase() : 'UNKNOWN';
+    logger.info(`[PaymentService] HDFC API verified status for ${payment.orderId}: ${bankStatus}`);
+
+    // 5. Success Path: Bank status is CHARGED
+    if (bankStatus === HDFC_ORDER_STATUS.CHARGED) {
+      const paymentMethod =
+        hdfcOrder.payment_method_type ||
+        hdfcOrder.payment_method ||
+        data.payment_method_type ||
+        data.payment_method ||
+        null;
+      const gatewayRef =
+        hdfcOrder.txn_id ||
+        hdfcOrder.bank_reference ||
+        hdfcOrder.gateway_reference_id ||
+        null;
+
+      await this.paymentState.transition(payment.id, PAYMENT_STATUS.SUCCESS, {
+        method: paymentMethod,
+        gatewayReference: gatewayRef,
+      });
+
+      // Post-payment enrollment fulfillment
+      try {
+        if (typeof this.activateEnrollment === 'function') {
+          await this.activateEnrollment(payment.enrollmentId);
+        } else {
+          const { activateEnrollmentEngine } = require('../../enrollment/enrollment.controller');
+          await activateEnrollmentEngine(payment.enrollmentId);
+        }
+      } catch (fulfillmentErr) {
+        logger.error(
+          `[PaymentService] Post-payment activation failed for enrollment ${payment.enrollmentId}: ${fulfillmentErr.message}`
+        );
+      }
+
+      return {
+        success: true,
+        status: PAYMENT_STATUS.SUCCESS,
+        orderId: payment.orderId,
+        enrollmentId: payment.enrollmentId,
+        redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&status=SUCCESS`,
+      };
+    }
+
+    // 6. Terminal Failure Path
+    if (TERMINAL_FAILURES.includes(bankStatus)) {
+      const failureReason =
+        hdfcOrder.bank_error_message ||
+        hdfcOrder.error_message ||
+        hdfcOrder.message ||
+        bankStatus;
+
+      await this.paymentState.transition(payment.id, PAYMENT_STATUS.FAILED, {
+        failureReason,
+      });
+
+      return {
+        success: false,
+        status: PAYMENT_STATUS.FAILED,
+        orderId: payment.orderId,
+        enrollmentId: payment.enrollmentId,
+        redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&failed=true&reason=${encodeURIComponent(failureReason)}`,
+      };
+    }
+
+    // 7. Non-terminal / Pending Path (e.g. PENDING_VBV, AUTHORIZING, NEW)
+    await this.paymentState.transition(payment.id, PAYMENT_STATUS.PENDING).catch(() => {
+      // Ignore if transition CREATED -> PENDING is already in progress
+    });
+
+    return {
+      success: false,
+      status: PAYMENT_STATUS.PENDING,
+      orderId: payment.orderId,
+      enrollmentId: payment.enrollmentId,
+      redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&pending=true`,
+    };
   }
 }
 
