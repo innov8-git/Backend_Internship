@@ -35,6 +35,11 @@ const swaggerDefinition = {
         name: 'refreshToken',
         description: 'HttpOnly Refresh Token cookie automatically sent by the browser.',
       },
+      basicAuth: {
+        type: 'http',
+        scheme: 'basic',
+        description: 'HTTP Basic Auth used by HDFC SmartGateway server-to-server webhooks.',
+      },
     },
     schemas: {
       ApiResponse: {
@@ -182,6 +187,25 @@ const swaggerDefinition = {
         properties: {
           userId: { type: 'string', format: 'uuid' },
           roleName: { type: 'string', enum: ['STUDENT', 'TRAINER', 'ADMIN'], example: 'TRAINER' },
+        },
+      },
+      CreatePaymentOrderRequest: {
+        type: 'object',
+        required: ['enrollmentId'],
+        properties: {
+          enrollmentId: {
+            type: 'string',
+            format: 'uuid',
+            description: 'ID of the enrollment to create or reuse payment order for',
+            example: '123e4567-e89b-12d3-a456-426614174000',
+          },
+          provider: {
+            type: 'string',
+            enum: ['hdfc', 'mock'],
+            default: 'hdfc',
+            description: 'Payment provider / gateway to initiate session with',
+            example: 'hdfc',
+          },
         },
       },
     },
@@ -456,6 +480,92 @@ const swaggerDefinition = {
         responses: {
           200: { description: 'Role assigned successfully' },
           403: { description: 'Forbidden - requires rbac:manage permission' },
+        },
+      },
+    },
+    '/payments/orders': {
+      post: {
+        summary: 'Create or Reuse Payment Order',
+        description: 'Creates a new payment order with HDFC SmartGateway or reuses a fresh active session (< 12 mins). Enforces anti-tampering by deriving amount strictly from server-side price snapshots.',
+        tags: ['Payments'],
+        security: [{ bearerAuth: [] }],
+        requestBody: {
+          required: true,
+          content: {
+            'application/json': { schema: { $ref: '#/components/schemas/CreatePaymentOrderRequest' } },
+          },
+        },
+        responses: {
+          201: { description: 'Payment order created or active session reused successfully' },
+          400: { description: 'Invalid enrollment state, unverified email, or unaccepted terms' },
+          401: { description: 'Unauthorized' },
+          403: { description: 'Forbidden - requires STUDENT role' },
+          409: { description: 'Enrollment is already paid or active' },
+        },
+      },
+    },
+    '/payments/handle-return': {
+      get: {
+        summary: 'Bank Redirection Return Handler (GET)',
+        description: 'Handles browser return redirection from HDFC SmartGateway after checkout attempt. Verifies transaction state with bank S2S and redirects student to front-end status page.',
+        tags: ['Payments'],
+        parameters: [
+          { in: 'query', name: 'order_id', schema: { type: 'string' }, description: 'Gateway order ID' },
+          { in: 'query', name: 'status', schema: { type: 'string' }, description: 'Optional gateway status indicator' },
+        ],
+        responses: {
+          302: { description: 'Redirects browser to frontend status page' },
+        },
+      },
+      post: {
+        summary: 'Bank Redirection Return Handler (POST)',
+        description: 'Handles POST callback redirection from banks/gateway after transaction attempt.',
+        tags: ['Payments'],
+        responses: {
+          302: { description: 'Redirects browser to frontend status page' },
+        },
+      },
+    },
+    '/payments/webhook': {
+      post: {
+        summary: 'HDFC SmartGateway Webhook Ingestion',
+        description: 'Asynchronous webhook receiver for gateway events (ORDER_SUCCEEDED, ORDER_FAILED, REFUND_SUCCEEDED). Responds immediately with HTTP 200 within gateway SLA and enqueues event processing with deduplication.',
+        tags: ['Payments'],
+        security: [{ basicAuth: [] }],
+        responses: {
+          200: { description: 'Webhook event received successfully' },
+          401: { description: 'Unauthorized - invalid Basic Auth credentials' },
+        },
+      },
+    },
+    '/payments/{id}/receipt': {
+      get: {
+        summary: 'Download Payment Receipt / Tax Invoice (PDF)',
+        description: 'Generates and downloads a dynamic PDF tax receipt for a successful payment. Restricted to the student owner or an ADMIN.',
+        tags: ['Payments'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            in: 'path',
+            name: 'id',
+            required: true,
+            schema: { type: 'string' },
+            description: 'Payment ID or Order ID',
+          },
+        ],
+        responses: {
+          200: {
+            description: 'PDF tax receipt stream',
+            content: {
+              'application/pdf': {
+                schema: { type: 'string', format: 'binary' },
+              },
+            },
+          },
+          400: { description: 'Receipt unavailable (payment not in SUCCESS status)' },
+          401: { description: 'Unauthorized' },
+          403: { description: 'Forbidden - not authorized to access this receipt' },
+          404: { description: 'Payment record not found' },
         },
       },
     },
