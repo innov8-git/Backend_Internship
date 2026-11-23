@@ -148,6 +148,9 @@ class PaymentStateService {
       if (reason) {
         updateData.failureReason = reason;
       }
+      if (options.expiresAt) {
+        updateData.expiresAt = options.expiresAt;
+      }
     }
 
     if (options.method) {

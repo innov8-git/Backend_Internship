@@ -502,6 +502,213 @@ class PaymentService {
     const { webhookService } = require('./webhook.service');
     return webhookService.processWebhook(body);
   }
+
+  /**
+   * Admin Payment Sync (PAY-19)
+   * Queries HDFC SmartGateway directly to reconcile a payment's status.
+   *
+   * @param {string} paymentIdOrOrderId - Payment UUID, orderId, or hdfcOrderId
+   * @param {Object} [adminUser] - Requesting administrator
+   * @returns {Promise<Object>}
+   */
+  async adminSyncPayment(paymentIdOrOrderId, adminUser = null) {
+    if (!paymentIdOrOrderId || typeof paymentIdOrOrderId !== 'string' || !paymentIdOrOrderId.trim()) {
+      throw ApiError.badRequest('INVALID_PAYMENT_ID', 'Payment identifier is required');
+    }
+
+    const cleanId = paymentIdOrOrderId.trim();
+
+    const payment = await this.prisma.payment.findFirst({
+      where: {
+        OR: [
+          { id: cleanId },
+          { orderId: cleanId },
+          { hdfcOrderId: cleanId },
+        ],
+      },
+    });
+
+    if (!payment) {
+      throw ApiError.notFound(`Payment with ID "${cleanId}"`);
+    }
+
+    // Query HDFC SmartGateway directly
+    const bankOrder = await this.hdfc.getOrder(payment.hdfcOrderId || payment.orderId);
+    const bankStatus = bankOrder && bankOrder.status ? String(bankOrder.status).toUpperCase() : 'UNKNOWN';
+
+    logger.info(`[PaymentService] Admin sync query returned status ${bankStatus} for payment ${payment.orderId}`);
+
+    let updated = payment;
+
+    if (bankStatus === HDFC_ORDER_STATUS.CHARGED) {
+      if (payment.status !== PAYMENT_STATUS.SUCCESS) {
+        updated = await this.paymentState.transition(payment.id, PAYMENT_STATUS.SUCCESS, {
+          method: bankOrder.payment_method_type || bankOrder.payment_method || null,
+          gatewayReference: bankOrder.txn_id || bankOrder.bank_reference || null,
+        });
+
+        // Trigger post-payment enrollment activation
+        try {
+          if (typeof this.activateEnrollment === 'function') {
+            await this.activateEnrollment(payment.enrollmentId);
+          } else {
+            const { activateEnrollmentEngine } = require('../../enrollment/enrollment.controller');
+            await activateEnrollmentEngine(payment.enrollmentId);
+          }
+        } catch (fulfillmentErr) {
+          logger.error(`[PaymentService] Admin sync activation failed for ${payment.enrollmentId}: ${fulfillmentErr.message}`);
+        }
+      }
+    } else if (TERMINAL_FAILURES.includes(bankStatus)) {
+      if (payment.status !== PAYMENT_STATUS.FAILED) {
+        const failureReason = bankOrder.bank_error_message || bankOrder.error_message || bankStatus;
+        updated = await this.paymentState.transition(payment.id, PAYMENT_STATUS.FAILED, {
+          failureReason,
+        });
+      }
+    }
+
+    if (adminUser && adminUser.id) {
+      try {
+        const { addAudit } = require('../../audit-log/audit-log.service');
+        await addAudit({
+          userId: adminUser.id,
+          action: 'ADMIN_PAYMENT_SYNC',
+          entity: 'Payment',
+          entityId: payment.id,
+          meta: { orderId: payment.orderId, bankStatus, previousStatus: payment.status, nextStatus: updated.status },
+        });
+      } catch (auditErr) {
+        logger.warn(`[PaymentService] Could not write audit log for admin sync: ${auditErr.message}`);
+      }
+    }
+
+    const finalPayment = await this.prisma.payment.findUnique({
+      where: { id: payment.id },
+      include: { events: { orderBy: { processedAt: 'desc' } } },
+    });
+
+    return {
+      message: 'Payment synchronized with HDFC SmartGateway successfully',
+      bankStatus,
+      payment: finalPayment,
+    };
+  }
+
+  /**
+   * Admin Payment Refund (PAY-19)
+   * Initiates full or partial refund via HdfcProvider and updates payment state.
+   *
+   * @param {string} paymentIdOrOrderId
+   * @param {Object} [options]
+   * @param {number} [options.amount] - Refund amount in rupees (optional; full remaining balance if omitted)
+   * @param {string} [options.reason] - Explanation for refund
+   * @param {Object} [options.adminUser] - Requesting administrator
+   * @returns {Promise<Object>}
+   */
+  async adminRefundPayment(paymentIdOrOrderId, { amount = null, reason = 'Administrative refund', adminUser = null } = {}) {
+    if (!paymentIdOrOrderId || typeof paymentIdOrOrderId !== 'string' || !paymentIdOrOrderId.trim()) {
+      throw ApiError.badRequest('INVALID_PAYMENT_ID', 'Payment identifier is required');
+    }
+
+    const cleanId = paymentIdOrOrderId.trim();
+
+    const payment = await this.prisma.payment.findFirst({
+      where: {
+        OR: [
+          { id: cleanId },
+          { orderId: cleanId },
+          { hdfcOrderId: cleanId },
+        ],
+      },
+    });
+
+    if (!payment) {
+      throw ApiError.notFound(`Payment with ID "${cleanId}"`);
+    }
+
+    if (payment.status !== PAYMENT_STATUS.SUCCESS && payment.status !== PAYMENT_STATUS.REFUND_PENDING) {
+      throw ApiError.badRequest(
+        'INVALID_PAYMENT_STATUS_FOR_REFUND',
+        `Only successful payments can be refunded. Current status is ${payment.status}`
+      );
+    }
+
+    const capturedPaise = payment.amount;
+    const alreadyRefundedPaise = payment.refundAmount || 0;
+    const remainingRefundablePaise = capturedPaise - alreadyRefundedPaise;
+
+    if (remainingRefundablePaise <= 0) {
+      throw ApiError.badRequest('ALREADY_FULLY_REFUNDED', 'This payment has already been fully refunded');
+    }
+
+    let targetRefundPaise = remainingRefundablePaise;
+    if (amount !== null && amount !== undefined) {
+      if (typeof amount !== 'number' || amount <= 0 || isNaN(amount)) {
+        throw ApiError.badRequest('INVALID_REFUND_AMOUNT', 'Refund amount must be a positive number');
+      }
+      // amount is provided in major units (rupees)
+      const requestedPaise = Math.round(amount * 100);
+      if (requestedPaise > remainingRefundablePaise) {
+        throw ApiError.badRequest(
+          'REFUND_EXCEEDS_CAPTURED_AMOUNT',
+          `Requested refund of ₹${amount.toFixed(2)} exceeds remaining refundable balance of ₹${(remainingRefundablePaise / 100).toFixed(2)}`
+        );
+      }
+      targetRefundPaise = requestedPaise;
+    }
+
+    const targetRefundRupees = Number((targetRefundPaise / 100).toFixed(2));
+
+    // Call HDFC SmartGateway refund API
+    const refundResult = await this.hdfc.refund(
+      payment.hdfcOrderId || payment.orderId,
+      targetRefundRupees,
+      reason
+    );
+
+    const refundId = refundResult.refund_id || refundResult.id || refundResult.unique_request_id || `ref_${Date.now()}`;
+    const newRefundAmountPaise = alreadyRefundedPaise + targetRefundPaise;
+
+    // Transition payment to REFUNDED
+    await this.paymentState.transition(payment.id, PAYMENT_STATUS.REFUNDED, {
+      refundId,
+      refundAmount: newRefundAmountPaise,
+      refundStatus: 'SUCCESS',
+      reason,
+    });
+
+    if (adminUser && adminUser.id) {
+      try {
+        const { addAudit } = require('../../audit-log/audit-log.service');
+        await addAudit({
+          userId: adminUser.id,
+          action: 'ADMIN_PAYMENT_REFUND',
+          entity: 'Payment',
+          entityId: payment.id,
+          meta: {
+            orderId: payment.orderId,
+            refundId,
+            refundRupees: targetRefundRupees,
+            reason,
+          },
+        });
+      } catch (auditErr) {
+        logger.warn(`[PaymentService] Could not write audit log for admin refund: ${auditErr.message}`);
+      }
+    }
+
+    const finalPayment = await this.prisma.payment.findUnique({
+      where: { id: payment.id },
+      include: { events: { orderBy: { processedAt: 'desc' } } },
+    });
+
+    return {
+      message: 'Payment refund processed successfully',
+      payment: finalPayment,
+      refund: refundResult,
+    };
+  }
 }
 
 const paymentService = new PaymentService();

@@ -569,6 +569,67 @@ const swaggerDefinition = {
         },
       },
     },
+    '/admin/payments/{id}/sync': {
+      post: {
+        summary: 'Admin Reconcile & Synchronize Payment Status with HDFC',
+        description: 'Queries HDFC SmartGateway API to verify transaction state and reconcile local payment & enrollment status. Restricted to ADMIN.',
+        tags: ['Admin', 'Payments'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            in: 'path',
+            name: 'id',
+            required: true,
+            schema: { type: 'string' },
+            description: 'Payment ID or Order ID',
+          },
+        ],
+        responses: {
+          200: { description: 'Payment synchronized successfully with bank' },
+          401: { description: 'Unauthorized' },
+          403: { description: 'Forbidden (requires ADMIN role)' },
+          404: { description: 'Payment not found' },
+        },
+      },
+    },
+    '/admin/payments/{id}/refund': {
+      post: {
+        summary: 'Admin Initiate Payment Refund',
+        description: 'Initiates a full or partial refund via HDFC SmartGateway, records refund metadata and transitions status to REFUNDED. Restricted to ADMIN.',
+        tags: ['Admin', 'Payments'],
+        security: [{ bearerAuth: [] }],
+        parameters: [
+          {
+            in: 'path',
+            name: 'id',
+            required: true,
+            schema: { type: 'string' },
+            description: 'Payment ID or Order ID',
+          },
+        ],
+        requestBody: {
+          required: false,
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  amount: { type: 'number', description: 'Refund amount in INR (optional; full remaining balance if omitted)' },
+                  reason: { type: 'string', description: 'Reason for refund' },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          200: { description: 'Refund initiated and completed successfully' },
+          400: { description: 'Invalid refund amount or payment not in refundable state' },
+          401: { description: 'Unauthorized' },
+          403: { description: 'Forbidden (requires ADMIN role)' },
+          404: { description: 'Payment not found' },
+        },
+      },
+    },
   },
 };
 

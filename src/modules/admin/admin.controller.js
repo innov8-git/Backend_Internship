@@ -508,6 +508,25 @@ const getAdminPaymentById = asyncHandler(async (req, res) => {
   });
 });
 
+const syncAdminPayment = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { paymentService } = require('../payments/services/payment.service');
+  const result = await paymentService.adminSyncPayment(id, req.user);
+  ok(res, result);
+});
+
+const refundAdminPayment = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { amount, reason } = req.body;
+  const { paymentService } = require('../payments/services/payment.service');
+  const result = await paymentService.adminRefundPayment(id, {
+    amount,
+    reason,
+    adminUser: req.user,
+  });
+  ok(res, result);
+});
+
 // ─── Certificates Management ─────────────────────────────────────────────────
 
 const listAdminCertificates = asyncHandler(async (req, res) => {
@@ -1177,6 +1196,8 @@ module.exports = {
   getAdminEnrollmentById,
   listAdminPayments,
   getAdminPaymentById,
+  syncAdminPayment,
+  refundAdminPayment,
   listAdminCertificates,
   resendCertificateEmail,
   listAdminAuditLogs,
