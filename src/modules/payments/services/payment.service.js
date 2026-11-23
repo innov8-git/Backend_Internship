@@ -491,6 +491,17 @@ class PaymentService {
       redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&pending=true`,
     };
   }
+
+  /**
+   * Helper delegate to WebhookService for asynchronous event processing.
+   *
+   * @param {Object} body
+   * @returns {Promise<Object>}
+   */
+  async processWebhookAsync(body) {
+    const { webhookService } = require('./webhook.service');
+    return webhookService.processWebhook(body);
+  }
 }
 
 const paymentService = new PaymentService();

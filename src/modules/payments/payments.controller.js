@@ -3,6 +3,7 @@
 const { asyncHandler, created, ok, ApiError } = require('../../utils');
 const logger = require('../../libs/logger');
 const { paymentService } = require('./services/payment.service');
+const { webhookService } = require('./services/webhook.service');
 
 /**
  * Payments Controller
@@ -57,14 +58,17 @@ const handleWebhook = asyncHandler(async (req, res) => {
     orderId,
   });
 
-  // Hook point for asynchronous deduplication & queue processing (PAY-12)
-  if (typeof paymentService.processWebhookAsync === 'function') {
-    setImmediate(() => {
-      paymentService.processWebhookAsync(req.body).catch((err) => {
-        logger.error('[PaymentsController] Asynchronous webhook processing error:', err.message);
-      });
+  // Asynchronous queueing via setImmediate ensures immediate HTTP 200 response
+  setImmediate(() => {
+    const processPromise =
+      typeof paymentService.processWebhookAsync === 'function'
+        ? paymentService.processWebhookAsync(req.body)
+        : webhookService.processWebhook(req.body);
+
+    processPromise.catch((err) => {
+      logger.error('[PaymentsController] Asynchronous webhook processing error:', err.message);
     });
-  }
+  });
 
   return res.status(200).json({ received: true });
 });
