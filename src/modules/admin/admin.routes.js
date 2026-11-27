@@ -3,6 +3,11 @@ const adminController = require('./admin.controller');
 const adminCatalogController = require('./admin-catalog.controller');
 const adminProjectsController = require('./admin-projects.controller');
 const adminQuestionsController = require('./admin-questions.controller');
+const adminTpoController = require('./admin-tpo.controller');
+const adminChangeRequestsController = require('./admin-change-requests.controller');
+const internshipsController = require('../internships/internships.controller');
+const { validateInternshipPayload } = require('../internships/internships.validator');
+const trainerApplicationsController = require('../trainer-applications/trainer-applications.controller');
 const { authenticate, authorize } = require('../../common/guards');
 const { ROLES } = require('../../common/constants');
 const { validate } = require('../../common/pipes');
@@ -10,6 +15,13 @@ const {
   createTrainerSchema,
   updateTrainerPrivilegeSchema,
 } = require('./dto/admin-trainer.dto');
+const {
+  createTpoSchema,
+  updateTpoSchema,
+} = require('./dto/admin-tpo.dto');
+const {
+  acceptTrainerApplicationSchema,
+} = require('../trainer-applications/trainer-applications.dto');
 
 const router = Router();
 
@@ -24,12 +36,14 @@ router.get('/designations', adminCatalogController.listAdminDesignations);
 router.post('/designations', adminCatalogController.createDesignation);
 router.put('/designations/:id', adminCatalogController.updateDesignation);
 router.patch('/designations/:id/status', adminCatalogController.updateDesignationStatus);
+router.delete('/designations/:id', adminCatalogController.deleteDesignation);
 
 // ─── Catalog: Domains ────────────────────────────────────────────────────────
 router.get('/domains', adminCatalogController.listAdminDomains);
 router.post('/domains', adminCatalogController.createDomain);
 router.put('/domains/:id', adminCatalogController.updateDomain);
 router.patch('/domains/:id/status', adminCatalogController.updateDomainStatus);
+router.delete('/domains/:id', adminCatalogController.deleteDomain);
 router.get('/domains/:domainId/questions', adminQuestionsController.listDomainQuestions);
 router.post('/domains/:domainId/questions', adminQuestionsController.createDomainQuestion);
 router.put('/domains/:domainId/questions/:questionId', adminQuestionsController.updateDomainQuestion);
@@ -43,16 +57,18 @@ router.put('/projects/:id', adminProjectsController.updateProject);
 router.patch('/projects/:id/status', adminProjectsController.updateProjectStatus);
 router.delete('/projects/:id', adminProjectsController.deleteProject);
 
+// ─── Catalog: Partner Internships ───────────────────────────────────────────
+router.get('/internships', internshipsController.listInternships);
+router.post('/internships', validateInternshipPayload, internshipsController.createInternship);
+router.put('/internships/:id', validateInternshipPayload, internshipsController.updateInternship);
+router.delete('/internships/:id', internshipsController.deleteInternship);
+router.post('/internships/reset', internshipsController.resetInternships);
+
 // ─── Project Assignments ─────────────────────────────────────────────────────
 router.get('/project-assignments', adminProjectsController.listProjectAssignments);
 router.post('/project-assignments', adminProjectsController.assignProject);
 router.delete('/project-assignments/:enrollmentId', adminProjectsController.unassignProject);
 
-// ─── Catalog: Internship Plans ───────────────────────────────────────────────
-router.get('/internship-plans', adminCatalogController.listAdminPlans);
-router.post('/internship-plans', adminCatalogController.createPlan);
-router.put('/internship-plans/:id', adminCatalogController.updatePlan);
-router.patch('/internship-plans/:id/status', adminCatalogController.updatePlanStatus);
 
 // ─── Catalog: Assessments ────────────────────────────────────────────────────
 router.get('/assessments', adminCatalogController.listAdminAssessments);
@@ -64,10 +80,19 @@ router.patch('/assessments/:designationId/publish', adminCatalogController.publi
 router.get('/users', adminController.listUsers);
 router.patch('/users/:id/roles', adminController.updateUserRoles);
 router.patch('/users/:id/status', adminController.updateUserStatus);
+router.patch('/users/:id/trainer', adminController.updateStudentTrainer);
 
-// ─── Enrollments ─────────────────────────────────────────────────────────────
+
+// ─── Enrollments Monitoring ──────────────────────────────────────────────────
 router.get('/enrollments', adminController.listAdminEnrollments);
 router.get('/enrollments/:id', adminController.getAdminEnrollmentById);
+
+// ─── Submissions & Escalations Oversight ─────────────────────────────────────
+router.get('/submissions', adminController.listAdminSubmissions);
+router.post('/submissions/:id/review', adminController.reviewAdminSubmission);
+
+// ─── Revenue Analytics ───────────────────────────────────────────────────────
+router.get('/revenue', adminController.getAdminRevenue);
 
 // ─── Payments ────────────────────────────────────────────────────────────────
 router.get('/payments', adminController.listAdminPayments);
@@ -87,12 +112,41 @@ router.get('/teams', adminController.listAdminTeams);
 
 // ─── Trainer Assignments ─────────────────────────────────────────────────────
 router.get('/trainer-assignments', adminController.listTrainerAssignments);
+router.get('/trainer-assignments/summary', adminController.getTrainerAssignmentsSummary);
 router.post('/trainer-assignments', adminController.createTrainerAssignment);
 router.delete('/trainer-assignments/:id', adminController.deleteTrainerAssignment);
 
 // ─── Trainers Management ─────────────────────────────────────────────────────
 router.get('/trainers', adminController.listTrainers);
 router.post('/trainers', validate(createTrainerSchema), adminController.createTrainer);
+router.get('/trainers/:id/resume', adminController.getTrainerResume);
 router.patch('/trainers/:id', validate(updateTrainerPrivilegeSchema), adminController.updateTrainerStatus);
+router.delete('/trainers/:id', adminController.deleteTrainer);
+router.get('/trainers/:id/assignments', adminController.listTrainerAssignmentsForTrainer);
+router.get('/trainers/:id/reports', adminController.getAdminTrainerReports);
+router.post('/trainers/:id/assignments', adminController.assignToTrainer);
+router.delete('/trainers/:trainerId/assignments/:assignmentId', adminController.removeTrainerAssignmentForTrainer);
+
+// ─── Trainer Join Requests ───────────────────────────────────────────────────
+router.get('/trainer-applications', trainerApplicationsController.listTrainerApplications);
+router.get('/trainer-applications/:id/resume', trainerApplicationsController.getTrainerApplicationResume);
+router.post(
+  '/trainer-applications/:id/accept',
+  validate(acceptTrainerApplicationSchema),
+  trainerApplicationsController.acceptTrainerApplication,
+);
+router.delete('/trainer-applications/:id', trainerApplicationsController.deleteTrainerApplication);
+
+// ─── Trainer Change Requests (student-submitted, admin resolves) ──────────────
+router.get('/trainer-change-requests', adminChangeRequestsController.listTrainerChangeRequests);
+router.patch('/trainer-change-requests/:id', adminChangeRequestsController.resolveTrainerChangeRequest);
+
+// ─── TPOs (Referral Codes & Student Attribution) ─────────────────────────────
+router.get('/tpos', adminTpoController.listAdminTpos);
+router.post('/tpos', validate(createTpoSchema), adminTpoController.createAdminTpo);
+router.get('/tpos/:id', adminTpoController.getAdminTpoById);
+router.patch('/tpos/:id', validate(updateTpoSchema), adminTpoController.updateAdminTpo);
+router.delete('/tpos/:id', adminTpoController.deleteAdminTpo);
+router.get('/tpos/:id/referrals', adminTpoController.listTpoReferrals);
 
 module.exports = router;

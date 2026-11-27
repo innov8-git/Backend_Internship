@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const enrollmentController = require('./enrollment.controller');
-const { authenticate, authorize } = require('../../common/guards');
+const { authenticate, optionalAuth, authorize } = require('../../common/guards');
 const { ROLES } = require('../../common/constants');
 
 const router = Router();
@@ -17,6 +17,10 @@ router.get('/enrollments/:id', authenticate, enrollmentController.getEnrollmentB
 
 // Payments (mock completion & legacy webhooks, orders are handled by paymentRoutes)
 router.post('/payments/mock/complete', authenticate, enrollmentController.completeMockPayment);
+router.post('/payments/demo-checkout', optionalAuth, enrollmentController.completeDemoCheckout);
 router.post('/payments/webhooks/:provider', enrollmentController.handlePaymentWebhook);
+
+// Student change-trainer request
+router.post('/enrollments/change-trainer-request', authenticate, authorize(ROLES.STUDENT), enrollmentController.submitChangeTrainerRequest);
 
 module.exports = router;

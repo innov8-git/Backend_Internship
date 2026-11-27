@@ -24,8 +24,6 @@ const DESCRIPTION_MIN = 10;
 const DESCRIPTION_MAX = 500;
 const MAX_BASE_PRICE = 100000000; // 10 lakh rupees in paise
 const MAX_SLABS = 16;
-const QUESTION_TEXT_MAX = 1000;
-const OPTION_TEXT_MAX = 300;
 const ASSESSMENT_MAX_SCORE = 15;
 
 function cleanText(v) {
@@ -57,28 +55,29 @@ function planDto(plan) {
     domainId: plan.domainId,
     durationMonths: plan.durationMonths,
     basePrice: plan.basePrice,
+    discountPercent: Number(plan.discountPercent) || 0,
     currency: plan.currency || 'INR',
     status: plan.status,
     designation: plan.designation
       ? {
-          _id: plan.designation.id,
-          name: plan.designation.name,
-          slug: plan.designation.slug,
-        }
+        _id: plan.designation.id,
+        name: plan.designation.name,
+        slug: plan.designation.slug,
+      }
       : null,
     domain: plan.domain
       ? {
-          _id: plan.domain.id,
-          name: plan.domain.name,
-          slug: plan.domain.slug,
-        }
+        _id: plan.domain.id,
+        name: plan.domain.name,
+        slug: plan.domain.slug,
+      }
       : null,
     createdAt: plan.createdAt,
     updatedAt: plan.updatedAt,
   };
 }
 
-function validateCatalogInput(body) {
+function validateCatalogInput(body, { requireDescription = true } = {}) {
   const name = cleanText(body?.name);
   const description = cleanMultiline(body?.description);
   const details = [];
@@ -89,10 +88,15 @@ function validateCatalogInput(body) {
       message: `Enter a name between ${NAME_MIN} and ${NAME_MAX} characters.`,
     });
   }
-  if (description.length < DESCRIPTION_MIN || description.length > DESCRIPTION_MAX) {
+  if (requireDescription && (description.length < DESCRIPTION_MIN || description.length > DESCRIPTION_MAX)) {
     details.push({
       field: 'description',
       message: `Enter a description between ${DESCRIPTION_MIN} and ${DESCRIPTION_MAX} characters.`,
+    });
+  } else if (!requireDescription && description.length > DESCRIPTION_MAX) {
+    details.push({
+      field: 'description',
+      message: `Keep the description to ${DESCRIPTION_MAX} characters or fewer.`,
     });
   }
   return { name, description, details };
@@ -150,7 +154,7 @@ const listAdminDesignations = asyncHandler(async (req, res) => {
 });
 
 const createDesignation = asyncHandler(async (req, res) => {
-  const { name, description, details } = validateCatalogInput(req.body);
+  const { name, description, details } = validateCatalogInput(req.body, { requireDescription: false });
   if (details.length > 0) throw ApiError.validationError(details);
 
   const existing = await prisma.designation.findFirst({
@@ -191,7 +195,7 @@ const updateDesignation = asyncHandler(async (req, res) => {
   const current = await prisma.designation.findUnique({ where: { id } });
   if (!current) throw ApiError.notFound('Designation not found.');
 
-  const { name, description, details } = validateCatalogInput(req.body);
+  const { name, description, details } = validateCatalogInput(req.body, { requireDescription: false });
   if (details.length > 0) throw ApiError.validationError(details);
 
   const existing = await prisma.designation.findFirst({
@@ -262,6 +266,39 @@ const updateDesignationStatus = asyncHandler(async (req, res) => {
   });
 
   ok(res, catalogItemDto(updated));
+});
+
+const deleteDesignation = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const current = await prisma.designation.findUnique({ where: { id } });
+  if (!current) throw ApiError.notFound('Designation not found.');
+
+  const [planCount, assessmentCount, scheduleCount, projectCount] = await Promise.all([
+    prisma.internshipPlan.count({ where: { designationId: id } }),
+    prisma.assessmentConfig.count({ where: { designationId: id } }),
+    prisma.scheduleTemplate.count({ where: { designationId: id } }),
+    prisma.project.count({ where: { designationId: id } }),
+  ]);
+
+  if (planCount > 0 || assessmentCount > 0 || scheduleCount > 0 || projectCount > 0) {
+    throw ApiError.conflict(
+      'IN_USE',
+      'Cannot delete this designation because it is linked to existing plans, projects, assessments, or schedules. Unpublish it instead.',
+    );
+  }
+
+  await prisma.designation.delete({ where: { id } });
+
+  await addAudit({
+    actorId: req.user.id,
+    action: 'DESIGNATION_DELETED',
+    entityType: 'Designation',
+    entityId: id,
+    before: catalogItemDto(current),
+    ip: req.ip,
+  });
+
+  ok(res, { success: true, message: 'Designation deleted successfully.' });
 });
 
 // ─── Domains ─────────────────────────────────────────────────────────────────
@@ -412,6 +449,38 @@ const updateDomainStatus = asyncHandler(async (req, res) => {
   ok(res, catalogItemDto(updated));
 });
 
+const deleteDomain = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const current = await prisma.domain.findUnique({ where: { id } });
+  if (!current) throw ApiError.notFound('Domain not found.');
+
+  const [planCount, scheduleCount, projectCount] = await Promise.all([
+    prisma.internshipPlan.count({ where: { domainId: id } }),
+    prisma.scheduleTemplate.count({ where: { domainId: id } }),
+    prisma.project.count({ where: { domainId: id } }),
+  ]);
+
+  if (planCount > 0 || scheduleCount > 0 || projectCount > 0) {
+    throw ApiError.conflict(
+      'IN_USE',
+      'Cannot delete this domain because it is linked to existing plans, projects, or schedules. Unpublish it instead.',
+    );
+  }
+
+  await prisma.domain.delete({ where: { id } });
+
+  await addAudit({
+    actorId: req.user.id,
+    action: 'DOMAIN_DELETED',
+    entityType: 'Domain',
+    entityId: id,
+    before: catalogItemDto(current),
+    ip: req.ip,
+  });
+
+  ok(res, { success: true, message: 'Domain deleted successfully.' });
+});
+
 // ─── Internship Plans ────────────────────────────────────────────────────────
 
 const listAdminPlans = asyncHandler(async (req, res) => {
@@ -450,8 +519,11 @@ const listAdminPlans = asyncHandler(async (req, res) => {
 });
 
 const createPlan = asyncHandler(async (req, res) => {
-  const { designationId, domainId, durationMonths, basePrice } = req.body;
+  const { designationId, domainId, durationMonths, basePrice, discountPercent } = req.body;
   const status = req.body.status || PUBLISH_STATUS.DRAFT;
+  const discount = discountPercent !== undefined && discountPercent !== null && discountPercent !== ''
+    ? Number(discountPercent)
+    : 0;
   const details = [];
 
   const designation = designationId
@@ -478,6 +550,13 @@ const createPlan = asyncHandler(async (req, res) => {
     details.push({
       field: 'basePrice',
       message: 'Enter a valid base price (greater than ₹0 and up to ₹10,00,000).',
+    });
+  }
+
+  if (!Number.isFinite(discount) || discount < 0 || discount > 100) {
+    details.push({
+      field: 'discountPercent',
+      message: 'Discount must be between 0 and 100%.',
     });
   }
 
@@ -506,6 +585,7 @@ const createPlan = asyncHandler(async (req, res) => {
       domainId,
       durationMonths: Number(durationMonths),
       basePrice: Number(basePrice),
+      discountPercent: discount,
       currency: 'INR',
       status,
       createdBy: req.user.id,
@@ -521,6 +601,7 @@ const createPlan = asyncHandler(async (req, res) => {
     entityId: plan.id,
     after: {
       basePrice: plan.basePrice,
+      discountPercent: plan.discountPercent,
       durationMonths: plan.durationMonths,
       designationId: plan.designationId,
       domainId: plan.domainId,
@@ -540,7 +621,12 @@ const updatePlan = asyncHandler(async (req, res) => {
   });
   if (!current) throw ApiError.notFound('Plan not found.');
 
-  const { designationId, domainId, durationMonths, basePrice } = req.body;
+  const { domainId, durationMonths, basePrice, discountPercent } = req.body;
+  const designationId = req.body.designationId || current.designationId;
+  const discount =
+    discountPercent !== undefined && discountPercent !== null && discountPercent !== ''
+      ? Number(discountPercent)
+      : Number(current.discountPercent) || 0;
   const details = [];
 
   const designation = designationId
@@ -570,6 +656,13 @@ const updatePlan = asyncHandler(async (req, res) => {
     });
   }
 
+  if (!Number.isFinite(discount) || discount < 0 || discount > 100) {
+    details.push({
+      field: 'discountPercent',
+      message: 'Discount must be between 0 and 100%.',
+    });
+  }
+
   if (details.length > 0) throw ApiError.validationError(details);
 
   const duplicate = await prisma.internshipPlan.findFirst({
@@ -591,6 +684,7 @@ const updatePlan = asyncHandler(async (req, res) => {
       domainId,
       durationMonths: Number(durationMonths),
       basePrice: Number(basePrice),
+      discountPercent: discount,
       updatedBy: req.user.id,
     },
     include: { designation: true, domain: true },
@@ -603,12 +697,14 @@ const updatePlan = asyncHandler(async (req, res) => {
     entityId: updated.id,
     before: {
       basePrice: current.basePrice,
+      discountPercent: current.discountPercent,
       durationMonths: current.durationMonths,
       designationId: current.designationId,
       domainId: current.domainId,
     },
     after: {
       basePrice: updated.basePrice,
+      discountPercent: updated.discountPercent,
       durationMonths: updated.durationMonths,
       designationId: updated.designationId,
       domainId: updated.domainId,
@@ -780,7 +876,6 @@ function parseDraftInput(body) {
     });
   } else {
     body.questions.forEach((raw, i) => {
-      const field = `questions[${i}]`;
       const text = typeof raw?.text === 'string' ? raw.text.trim() : '';
       const options = Array.isArray(raw?.options)
         ? raw.options.map((o) => (typeof o === 'string' ? o.trim() : ''))
@@ -1024,10 +1119,12 @@ module.exports = {
   createDesignation,
   updateDesignation,
   updateDesignationStatus,
+  deleteDesignation,
   listAdminDomains,
   createDomain,
   updateDomain,
   updateDomainStatus,
+  deleteDomain,
   listAdminPlans,
   createPlan,
   updatePlan,

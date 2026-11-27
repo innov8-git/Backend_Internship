@@ -6,10 +6,10 @@ const {
   created,
   parsePagination,
   paginatedResponse,
+  hashPassword,
 } = require('../../utils');
 const {
   ROLES,
-  USER_STATUS,
   PUBLISH_STATUS,
   SCHEDULE_STATUS,
   ENROLLMENT_STATUS,
@@ -19,11 +19,85 @@ const {
   TEAM_STATUS,
   MEMBER_STATUS,
 } = require('../../common/constants');
+<<<<<<< HEAD
+=======
+const { sendPaymentSuccessEmail } = require('../../libs/email');
+const { computeTeamReadiness } = require('../teams/teams.controller');
+const { notifyAdmins } = require('../notifications/services/notifications.service');
+const { normalizeReferralCode } = require('../admin/services/tpo-code.util');
+const { InternshipsService } = require('../internships/services/internships.service');
+>>>>>>> 972d1255389917bf0ec081c05299207c5c2e0552
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
 const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
 
 const QUOTE_TTL_HOURS = 24;
+
+// ─── Student: Submit a Change Trainer Request ────────────────────────────────
+
+const submitChangeTrainerRequest = asyncHandler(async (req, res) => {
+  const studentId = req.user.id;
+  const { enrollmentId, reason, mobile } = req.body;
+
+  if (!enrollmentId) {
+    throw ApiError.validationError([
+      { field: 'enrollmentId', message: 'Enrollment ID is required.' },
+    ]);
+  }
+
+  const trimmedReason = String(reason || '').trim();
+  if (!trimmedReason || trimmedReason.length < 10) {
+    throw ApiError.validationError([
+      { field: 'reason', message: 'Please provide a reason (at least 10 characters).' },
+    ]);
+  }
+
+  // Verify enrollment belongs to this student
+  const enrollment = await prisma.enrollment.findFirst({
+    where: { id: enrollmentId, userId: studentId },
+    include: {
+      trainerAssignments: {
+        where: { active: true },
+        take: 1,
+      },
+    },
+  });
+
+  if (!enrollment) {
+    throw ApiError.notFound('Enrollment not found or does not belong to you.');
+  }
+
+  // Check for existing pending request
+  const existing = await prisma.trainerChangeRequest.findFirst({
+    where: { studentId, enrollmentId, status: 'PENDING' },
+  });
+
+  if (existing) {
+    throw ApiError.conflict(
+      'DUPLICATE_REQUEST',
+      'You already have a pending trainer change request for this enrollment.',
+    );
+  }
+
+  const currentTrainerId = enrollment.trainerAssignments?.[0]?.trainerId || null;
+
+  const changeRequest = await prisma.trainerChangeRequest.create({
+    data: {
+      studentId,
+      enrollmentId,
+      currentTrainerId,
+      reason: trimmedReason,
+      mobile: mobile ? String(mobile).trim() : null,
+      status: 'PENDING',
+    },
+  });
+
+  ok(res, {
+    _id: changeRequest.id,
+    status: changeRequest.status,
+    message: 'Your request to change trainer has been submitted successfully.',
+  });
+});
 
 function planRef(plan) {
   if (!plan) return null;
@@ -31,6 +105,7 @@ function planRef(plan) {
     _id: plan.id,
     durationMonths: plan.durationMonths,
     basePrice: plan.basePrice,
+    discountPercent: Number(plan.discountPercent) || 0,
     currency: plan.currency || 'INR',
     designation: plan.designation
       ? { _id: plan.designation.id, name: plan.designation.name, slug: plan.designation.slug }
@@ -41,10 +116,57 @@ function planRef(plan) {
   };
 }
 
+function projectSummaryDto(project) {
+  if (!project) return null;
+  return {
+    _id: project.id,
+    title: project.title,
+    slug: project.slug,
+    description: project.description || '',
+    starterRepoUrl: project.starterRepoUrl || '',
+    appStarterRepoUrl: project.appStarterRepoUrl || '',
+    technologies: Array.isArray(project.technologies) ? project.technologies : [],
+    webTechStack: Array.isArray(project.webTechStack) ? project.webTechStack : [],
+    webDeliverables: project.webDeliverables || '',
+    appTechStack: Array.isArray(project.appTechStack) ? project.appTechStack : [],
+    appDeliverables: project.appDeliverables || '',
+    domain: project.domain
+      ? { _id: project.domain.id, name: project.domain.name, slug: project.domain.slug }
+      : null,
+  };
+}
+
+function buildMentorDto(enrollment) {
+  const activeAssignment =
+    enrollment.trainerAssignments?.find((a) => a.active && a.trainer) ||
+    enrollment.team?.trainerAssignments?.find((a) => a.active && a.trainer) ||
+    null;
+
+  const trainer = activeAssignment?.trainer;
+  if (!trainer) return null;
+
+  const tp = trainer.trainerProfile;
+  return {
+    _id: trainer.id,
+    name: trainer.name,
+    email: trainer.email,
+    avatarUrl: trainer.avatarUrl || null,
+    designation: trainer.headline || (tp?.domain ? `${tp.domain} Mentor` : 'Engineering Mentor'),
+    organization: tp?.organization || trainer.organization || 'ALFRE Engineering Network',
+    bio: tp?.bio || trainer.bio || 'Assigned internship mentor responsible for reviewing your GitHub submissions and guiding milestone sign-off.',
+    domain: tp?.domain || null,
+    experience: tp?.experience || null,
+    linkedinUrl: tp?.linkedinUrl || trainer.linkedinUrl || null,
+    specialties: [tp?.domain, 'Code Review', 'GitHub Workflows'].filter(Boolean),
+    availability: 'Assigned Reviewer',
+  };
+}
+
 function quoteDto(quote) {
   if (!quote) return null;
   return {
     _id: quote.id,
+    quoteId: quote.id,
     userId: quote.userId,
     planId: quote.planId,
     enrollmentType: quote.enrollmentType,
@@ -80,6 +202,9 @@ function termsAcceptanceDto(acceptance) {
 
 function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, certificate) {
   if (!enrollment) return null;
+
+  const mentor = buildMentorDto(enrollment);
+
   return {
     _id: enrollment.id,
     userId: enrollment.userId,
@@ -88,6 +213,8 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     planId: enrollment.planId,
     plan: planRef(plan),
     quoteId: enrollment.quoteId || null,
+    mentor,
+    assignedTrainer: mentor,
     enrollmentType:
       enrollment.enrollmentType ||
       (enrollment.teamId ? ENROLLMENT_TYPE.TEAM : ENROLLMENT_TYPE.INDIVIDUAL),
@@ -99,6 +226,10 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     termsAcceptedVersion: enrollment.termsAcceptedVersion || null,
     progress: progressCount || { approved: 0, total: 0 },
     certificateId: certificate?.id || null,
+    track: enrollment.track || 'web',
+    projectId: enrollment.projectId || null,
+    project: enrollment.project ? projectSummaryDto(enrollment.project) : null,
+    projectAssignedAt: enrollment.projectAssignedAt || null,
     createdAt: enrollment.createdAt,
     activatedAt: enrollment.activatedAt || null,
     completedAt: enrollment.completedAt || null,
@@ -190,7 +321,8 @@ const createQuote = asyncHandler(async (req, res) => {
     throw ApiError.notFound('Plan not found.');
   }
 
-  // Check student assessment attempt
+  // Assessment is optional (direct pricing & direct enrollment enabled);
+  // if the student has an attempt, honor the better discount between plan & attempt.
   const attempt = await prisma.assessmentAttempt.findUnique({
     where: {
       userId_designationId: {
@@ -199,14 +331,6 @@ const createQuote = asyncHandler(async (req, res) => {
       },
     },
   });
-
-  if (!attempt) {
-    throw ApiError.unprocessable(
-      'ASSESSMENT_REQUIRED',
-      'Take the assessment before getting a quote.',
-      [{ field: 'planId', message: 'Take the assessment before getting a quote.' }],
-    );
-  }
 
   let team = null;
   if (teamId) {
@@ -231,8 +355,10 @@ const createQuote = asyncHandler(async (req, res) => {
     }
   }
 
-  // Team quote discount is always 0%
-  const discountPercent = team ? 0 : Number(attempt.discountPercent) || 0;
+  // Team quote discount is always 0%; individual uses direct plan discount (or assessment discount if higher)
+  const planDiscount = Number(plan.discountPercent) || 0;
+  const attemptDiscount = Number(attempt?.discountPercent) || 0;
+  const discountPercent = team ? 0 : Math.max(planDiscount, attemptDiscount);
   const payableAmount = Math.round(plan.basePrice * (1 - discountPercent / 100));
   const expiresAt = new Date(Date.now() + QUOTE_TTL_HOURS * 60 * 60 * 1000);
 
@@ -242,7 +368,7 @@ const createQuote = asyncHandler(async (req, res) => {
       planId: plan.id,
       enrollmentType: team ? ENROLLMENT_TYPE.TEAM : ENROLLMENT_TYPE.INDIVIDUAL,
       teamId: team ? team.id : null,
-      attemptId: attempt.id,
+      attemptId: attempt ? attempt.id : null,
       basePrice: plan.basePrice,
       discountPercent,
       payableAmount,
@@ -257,7 +383,8 @@ const createQuote = asyncHandler(async (req, res) => {
 // ─── Enrollment Handlers ─────────────────────────────────────────────────────
 
 const createEnrollment = asyncHandler(async (req, res) => {
-  const { quoteId } = req.body;
+  const { quoteId, track } = req.body;
+  const normalizedTrack = String(track || 'web').toLowerCase() === 'app' ? 'app' : 'web';
   if (!quoteId) {
     throw ApiError.validationError([{ field: 'quoteId', message: 'Get a price quote first.' }]);
   }
@@ -351,12 +478,13 @@ const createEnrollment = asyncHandler(async (req, res) => {
     return created(res, enrollmentDto(updated, null, null, quote.plan, null, null));
   }
 
-  // Find latest published schedule template
+  // Find latest published generic schedule template (exclude project-specific templates)
   const template = await prisma.scheduleTemplate.findFirst({
     where: {
       designationId: quote.plan.designationId,
       domainId: quote.plan.domainId,
       durationMonths: quote.plan.durationMonths,
+      projectId: null,
       status: SCHEDULE_STATUS.PUBLISHED,
     },
     orderBy: { version: 'desc' },
@@ -372,6 +500,7 @@ const createEnrollment = asyncHandler(async (req, res) => {
       scheduleTemplateId: template ? template.id : null,
       scheduleVersion: template ? template.version : null,
       priceSnapshot,
+      track: normalizedTrack,
       status: ENROLLMENT_STATUS.PENDING_PAYMENT,
     },
   });
@@ -393,21 +522,56 @@ const listMyEnrollments = asyncHandler(async (req, res) => {
     where,
     include: {
       plan: { include: { designation: true, domain: true } },
-      team: true,
+      project: { include: { domain: true } },
+      team: {
+        include: {
+          trainerAssignments: {
+            where: { active: true },
+            include: {
+              trainer: {
+                include: { trainerProfile: true },
+              },
+            },
+          },
+        },
+      },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       certificate: true,
       taskProgress: true,
+      trainerAssignments: {
+        where: { active: true },
+        include: {
+          trainer: {
+            include: { trainerProfile: true },
+          },
+        },
+      },
     },
     orderBy: { createdAt: 'desc' },
     skip,
     take: limit,
   });
 
+  // Load shared team TaskProgress for any team enrollments
+  const teamIds = [...new Set(enrollments.map((e) => e.teamId).filter(Boolean))];
+  const teamProgressMap = new Map();
+  if (teamIds.length > 0) {
+    const teamProgress = await prisma.taskProgress.findMany({
+      where: { teamId: { in: teamIds } },
+    });
+    teamProgress.forEach((p) => {
+      const list = teamProgressMap.get(p.teamId) || [];
+      list.push(p);
+      teamProgressMap.set(p.teamId, list);
+    });
+  }
+
   const items = enrollments.map((e) => {
     const latestPayment = e.payments[0] || null;
+    const scopeProgress = e.teamId ? (teamProgressMap.get(e.teamId) || []) : e.taskProgress;
     const progressCount = {
-      approved: e.taskProgress.filter((p) => p.status === TASK_STATUS.APPROVED).length,
-      total: e.taskProgress.length,
+      approved: scopeProgress.filter((p) => p.status === TASK_STATUS.APPROVED).length,
+      total: scopeProgress.length,
     };
     return enrollmentDto(e, latestPayment, e.team, e.plan, progressCount, e.certificate);
   });
@@ -422,10 +586,31 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
     where: { id },
     include: {
       plan: { include: { designation: true, domain: true } },
-      team: { include: { members: true } },
+      project: { include: { domain: true } },
+      team: {
+        include: {
+          members: true,
+          trainerAssignments: {
+            where: { active: true },
+            include: {
+              trainer: {
+                include: { trainerProfile: true },
+              },
+            },
+          },
+        },
+      },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       certificate: true,
       taskProgress: true,
+      trainerAssignments: {
+        where: { active: true },
+        include: {
+          trainer: {
+            include: { trainerProfile: true },
+          },
+        },
+      },
     },
   });
 
@@ -438,9 +623,12 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
   }
 
   const latestPayment = enrollment.payments[0] || null;
+  const scopeProgress = enrollment.teamId
+    ? await prisma.taskProgress.findMany({ where: { teamId: enrollment.teamId } })
+    : enrollment.taskProgress;
   const progressCount = {
-    approved: enrollment.taskProgress.filter((p) => p.status === TASK_STATUS.APPROVED).length,
-    total: enrollment.taskProgress.length,
+    approved: scopeProgress.filter((p) => p.status === TASK_STATUS.APPROVED).length,
+    total: scopeProgress.length,
   };
 
   ok(res, enrollmentDto(enrollment, latestPayment, enrollment.team, enrollment.plan, progressCount, enrollment.certificate));
@@ -458,6 +646,132 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
   created(res, result);
 });
 
+<<<<<<< HEAD
+=======
+async function activateEnrollmentEngine(enrollmentId) {
+  const enrollment = await prisma.enrollment.findUnique({
+    where: { id: enrollmentId },
+    include: { plan: true, user: true },
+  });
+  if (!enrollment || enrollment.status !== ENROLLMENT_STATUS.PENDING_PAYMENT) return enrollment;
+
+  let template = null;
+  if (enrollment.scheduleTemplateId) {
+    template = await prisma.scheduleTemplate.findUnique({
+      where: { id: enrollment.scheduleTemplateId },
+    });
+  }
+  if (!template && enrollment.plan) {
+    template = await prisma.scheduleTemplate.findFirst({
+      where: {
+        designationId: enrollment.plan.designationId,
+        domainId: enrollment.plan.domainId,
+        durationMonths: enrollment.plan.durationMonths,
+        projectId: null,
+        status: SCHEDULE_STATUS.PUBLISHED,
+      },
+      orderBy: { version: 'desc' },
+    });
+  }
+
+  const updatedEnrollment = await prisma.enrollment.update({
+    where: { id: enrollmentId },
+    data: {
+      status: ENROLLMENT_STATUS.ACTIVE,
+      paymentStatus: PAYMENT_STATUS.SUCCESS,
+      activatedAt: new Date(),
+      scheduleTemplateId: template ? template.id : enrollment.scheduleTemplateId,
+      scheduleVersion: template ? template.version : enrollment.scheduleVersion,
+    },
+  });
+
+  // For team enrollments, only activate the team and seed shared tasks once readiness is met
+  let shouldSeedTasks = true;
+  if (enrollment.teamId) {
+    const team = await prisma.team.findUnique({
+      where: { id: enrollment.teamId },
+      include: { members: { include: { user: true } }, plan: true },
+    });
+    if (team) {
+      const readiness = await computeTeamReadiness(team);
+      if (readiness.ready) {
+        await prisma.team.update({
+          where: { id: enrollment.teamId },
+          data: { status: TEAM_STATUS.ACTIVE },
+        });
+      } else {
+        shouldSeedTasks = false;
+      }
+    }
+  }
+
+  // Create progress records for tasks (deduplicating by teamId for team enrollments)
+  // Note: Projects are manually assigned by Admin via /admin/project-assignments (no auto-assign).
+  if (template && shouldSeedTasks) {
+    const tasks = await prisma.taskDefinition.findMany({
+      where: { templateId: template.id },
+      orderBy: { sequence: 'asc' },
+    });
+
+    const templateTaskIds = new Set(tasks.map((t) => t.id));
+
+    for (const task of tasks) {
+      let prerequisites = [];
+      if (task.prerequisiteTaskIds) {
+        prerequisites = Array.isArray(task.prerequisiteTaskIds)
+          ? task.prerequisiteTaskIds
+          : JSON.parse(task.prerequisiteTaskIds || '[]');
+      }
+      const validPrereqs = prerequisites.filter((pid) => templateTaskIds.has(pid));
+      const initialStatus = validPrereqs.length > 0 ? TASK_STATUS.LOCKED : TASK_STATUS.AVAILABLE;
+
+      const existingProgress = await prisma.taskProgress.findFirst({
+        where: enrollment.teamId
+          ? { teamId: enrollment.teamId, taskId: task.id }
+          : { enrollmentId: enrollment.id, taskId: task.id },
+      });
+
+      if (!existingProgress) {
+        await prisma.taskProgress.create({
+          data: {
+            enrollmentId: enrollment.id,
+            teamId: enrollment.teamId || null,
+            taskId: task.id,
+            status: initialStatus,
+          },
+        });
+      }
+    }
+  }
+
+  // Alert admins that a new paid enrollment needs manual project & trainer assignment
+  await notifyAdmins({
+    type: 'ENROLLMENT_NEEDS_ALLOCATION',
+    title: `New active enrollment: ${enrollment.user?.name || 'Student'}`,
+    message: `${enrollment.user?.name || 'A student'} completed payment. Assign their capstone project and mentor.`,
+    link: '/admin/project-assignments',
+    metadata: { enrollmentId: enrollment.id, userId: enrollment.userId },
+  });
+
+  // Queue / Send payment success email
+  if (enrollment.user) {
+    try {
+      const snap = enrollment.priceSnapshot || {};
+      await sendPaymentSuccessEmail(
+        enrollment.user.email,
+        enrollment.user.name,
+        enrollment.id,
+        snap.payableAmount ? (snap.payableAmount / 100).toFixed(2) : '0',
+      );
+    } catch (err) {
+      logger.warn('Failed to send payment success email:', err.message);
+    }
+  }
+
+  return updatedEnrollment;
+}
+
+>>>>>>> 972d1255389917bf0ec081c05299207c5c2e0552
 const completeMockPayment = asyncHandler(async (req, res) => {
   const { orderId, outcome } = req.body;
   const normalizedOutcome = String(outcome || '').trim().toLowerCase();
@@ -542,6 +856,277 @@ const completeMockPayment = asyncHandler(async (req, res) => {
   ok(res, { status: PAYMENT_STATUS.SUCCESS });
 });
 
+const completeDemoCheckout = asyncHandler(async (req, res) => {
+  const {
+    fullName,
+    email,
+    phone,
+    college,
+    domainName,
+    duration,
+    durationMonths: rawDurationMonths,
+    projectId,
+    projectTitle,
+    amount: rawAmount,
+    track,
+    referralCode,
+    internshipId,
+    companyName,
+  } = req.body;
+
+  if (!email || !String(email).trim()) {
+    throw ApiError.badRequest('EMAIL_REQUIRED', 'Email address is required for demo checkout.');
+  }
+
+  // Validate optional TPO referral code before creating enrollment or payment
+  let referredTpo = null;
+  const normalizedCode = normalizeReferralCode(referralCode);
+  if (normalizedCode) {
+    referredTpo = await prisma.tpo.findUnique({
+      where: { referralCode: normalizedCode },
+      select: {
+        id: true,
+        name: true,
+        college: true,
+        referralCode: true,
+        isActive: true,
+      },
+    });
+    if (!referredTpo || !referredTpo.isActive) {
+      throw ApiError.validationError([
+        {
+          field: 'referralCode',
+          message: 'Invalid or inactive TPO reference code. Please double-check with your TPO.',
+        },
+      ]);
+    }
+  }
+
+  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanName = String(fullName || cleanEmail.split('@')[0] || 'Student').trim();
+
+  // 1. Resolve or create user
+  let user = null;
+  if (req.user?.id) {
+    user = await prisma.user.findUnique({ where: { id: req.user.id } });
+  }
+  if (!user) {
+    user = await prisma.user.findUnique({ where: { email: cleanEmail } });
+  }
+
+  if (!user) {
+    let studentRole = await prisma.roleModel.findUnique({ where: { name: ROLES.STUDENT } });
+    if (!studentRole) {
+      studentRole = await prisma.roleModel.findFirst({ where: { name: 'STUDENT' } });
+    }
+    const pwdHash = await hashPassword('DemoStudent123!');
+    user = await prisma.user.create({
+      data: {
+        name: cleanName,
+        email: cleanEmail,
+        phone: phone ? String(phone).trim() : null,
+        college: college ? String(college).trim() : null,
+        passwordHash: pwdHash,
+        status: 'ACTIVE',
+        emailVerified: true,
+        referredByTpoId: referredTpo?.id || null,
+        referralCodeUsed: referredTpo?.referralCode || null,
+        ...(studentRole && {
+          userRoles: {
+            create: { roleId: studentRole.id },
+          },
+        }),
+      },
+    });
+  } else {
+    const updateData = {};
+    if (cleanName && (!user.name || user.name === user.email)) updateData.name = cleanName;
+    if (phone && !user.phone) updateData.phone = String(phone).trim();
+    if (college && !user.college) updateData.college = String(college).trim();
+    if (referredTpo) {
+      updateData.referredByTpoId = referredTpo.id;
+      updateData.referralCodeUsed = referredTpo.referralCode;
+    }
+    if (Object.keys(updateData).length > 0) {
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: updateData,
+      });
+    }
+  }
+
+  // 2. Resolve Domain
+  let domain = null;
+  if (domainName) {
+    domain = await prisma.domain.findFirst({
+      where: {
+        OR: [
+          { name: { equals: String(domainName).trim(), mode: 'insensitive' } },
+          { slug: { equals: String(domainName).trim().toLowerCase(), mode: 'insensitive' } },
+        ],
+      },
+    });
+  }
+  if (!domain) {
+    domain = await prisma.domain.findFirst();
+  }
+
+  // 3. Resolve Duration Months
+  let durMonths = Number(rawDurationMonths);
+  if (!durMonths || Number.isNaN(durMonths)) {
+    const matched = String(duration || '').match(/\d+/);
+    durMonths = matched ? parseInt(matched[0], 10) : 3;
+  }
+
+  // 4. Resolve Plan
+  let plan = null;
+  if (domain) {
+    plan = await prisma.internshipPlan.findFirst({
+      where: {
+        domainId: domain.id,
+        durationMonths: durMonths,
+      },
+    });
+    if (!plan) {
+      plan = await prisma.internshipPlan.findFirst({
+        where: { domainId: domain.id },
+      });
+    }
+  }
+  if (!plan) {
+    plan = await prisma.internshipPlan.findFirst();
+  }
+
+  if (!plan && domain) {
+    let designation = await prisma.designation.findFirst();
+    if (!designation) {
+      designation = await prisma.designation.create({
+        data: {
+          name: 'Software Engineer',
+          slug: 'software-engineer',
+          description: 'Software Engineer Role',
+          status: 'PUBLISHED',
+        },
+      });
+    }
+    plan = await prisma.internshipPlan.create({
+      data: {
+        designationId: designation.id,
+        domainId: domain.id,
+        durationMonths: durMonths,
+        basePrice: 169900,
+        currency: 'INR',
+        status: 'PUBLISHED',
+      },
+    });
+  }
+
+  // 5. Resolve Project
+  let project = null;
+  if (projectId) {
+    project = await prisma.project.findFirst({
+      where: {
+        OR: [
+          { id: String(projectId).trim() },
+          { slug: String(projectId).trim().toLowerCase() },
+        ],
+      },
+    });
+  }
+  if (!project && projectTitle) {
+    project = await prisma.project.findFirst({
+      where: {
+        title: { equals: String(projectTitle).trim(), mode: 'insensitive' },
+      },
+    });
+  }
+  if (!project && domain) {
+    project = await prisma.project.findFirst({
+      where: { domainId: domain.id },
+      orderBy: { isDefault: 'desc' },
+    });
+  }
+
+  // 6. Resolve Amount (paise) from partner internship pricing if available, fallback to rawAmount / default
+  const resolvedQuote =
+    internshipId || companyName
+      ? InternshipsService.getQuote({
+          internshipId,
+          companyName,
+          domainName: domain?.name || domainName,
+          projectId: project?.id || projectId,
+          projectTitle: project?.title || projectTitle,
+          projectSlug: project?.slug,
+          durationMonths: durMonths,
+        })
+      : null;
+  const amount =
+    resolvedQuote && Number.isFinite(resolvedQuote.payablePaise)
+      ? resolvedQuote.payablePaise
+      : rawAmount
+        ? Number(rawAmount)
+        : 169900;
+
+  // 7. Create Enrollment
+  const enrollment = await prisma.enrollment.create({
+    data: {
+      userId: user.id,
+      planId: plan.id,
+      projectId: project ? project.id : null,
+      track: String(track || 'web').toLowerCase() === 'app' ? 'app' : 'web',
+      status: ENROLLMENT_STATUS.ACTIVE,
+      paymentStatus: PAYMENT_STATUS.SUCCESS,
+      activatedAt: new Date(),
+      projectAssignedAt: project ? new Date() : null,
+      priceSnapshot: {
+        amount,
+        currency: 'INR',
+        discount: 0,
+        payableAmount: amount,
+        ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
+      },
+    },
+  });
+
+  // 8. Create Payment
+  const orderId = `DEMO-TXN-${Math.floor(10000000 + Math.random() * 90000000)}`;
+  const payment = await prisma.payment.create({
+    data: {
+      enrollmentId: enrollment.id,
+      userId: user.id,
+      orderId,
+      provider: 'demo',
+      amount,
+      currency: 'INR',
+      status: PAYMENT_STATUS.SUCCESS,
+      gatewayReference: `pay_demo_${Math.random().toString(36).substring(2, 10)}`,
+      events: {
+        create: {
+          eventId: `evt_demo_${Date.now()}`,
+          type: 'payment.captured',
+          note: 'Demo payment completed directly in student modal.',
+        },
+      },
+    },
+  });
+
+  created(res, {
+    success: true,
+    enrollmentId: enrollment.id,
+    orderId: payment.orderId,
+    amount: payment.amount,
+    currency: payment.currency,
+    status: payment.status,
+    studentName: user.name,
+    studentEmail: user.email,
+    domainName: domain?.name,
+    projectTitle: project?.title,
+    durationMonths: durMonths,
+    referralCodeUsed: referredTpo?.referralCode || user.referralCodeUsed || null,
+    tpoName: referredTpo?.name || null,
+  });
+});
+
 const handlePaymentWebhook = asyncHandler(async (_req, res) => {
   ok(res, { received: true });
 });
@@ -555,6 +1140,8 @@ module.exports = {
   getEnrollmentById,
   createPaymentOrder,
   completeMockPayment,
+  completeDemoCheckout,
   handlePaymentWebhook,
   activateEnrollmentEngine,
+  submitChangeTrainerRequest,
 };

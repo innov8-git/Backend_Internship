@@ -1,17 +1,84 @@
 'use strict';
 
+const crypto = require('crypto');
 const { prisma } = require('../../../database');
 const { ApiError, hashPassword, comparePassword } = require('../../../utils');
 const tokenService = require('./token.service');
-const rbacService = require('./rbac.service');
 const logger = require('../../../libs/logger');
+const { sendPasswordResetEmail } = require('../../../libs/email');
 const otpService = require('./otp.service');
+const googleAuthService = require('./google-auth.service');
+const { invalidateAuthUserCache } = require('../../../common/guards');
+const { normalizeReferralCode } = require('../../admin/services/tpo-code.util');
 
 /**
  * Authentication Service
  * Implements business logic for registration, authentication, password recovery, and email verification.
  */
 class AuthService {
+  /**
+   * Resolves an optional TPO referral code.
+   * Returns null when no code is supplied; throws 422 when invalid or inactive.
+   */
+  async resolveActiveTpoByReferralCode(rawCode) {
+    const normalized = normalizeReferralCode(rawCode);
+    if (!normalized) return null;
+
+    const tpo = await prisma.tpo.findUnique({
+      where: { referralCode: normalized },
+      select: {
+        id: true,
+        name: true,
+        college: true,
+        referralCode: true,
+        isActive: true,
+      },
+    });
+
+    if (!tpo || !tpo.isActive) {
+      throw ApiError.validationError([
+        {
+          field: 'referralCode',
+          message: 'Invalid or inactive TPO reference code. Please double-check with your TPO.',
+        },
+      ]);
+    }
+
+    return tpo;
+  }
+
+  /**
+   * Public validation helper for live registration feedback.
+   */
+  async validateReferralCode(rawCode) {
+    const normalized = normalizeReferralCode(rawCode);
+    if (!normalized) {
+      throw ApiError.notFound('Reference code not found.');
+    }
+
+    const tpo = await prisma.tpo.findUnique({
+      where: { referralCode: normalized },
+      select: {
+        id: true,
+        name: true,
+        college: true,
+        referralCode: true,
+        isActive: true,
+      },
+    });
+
+    if (!tpo || !tpo.isActive) {
+      throw ApiError.notFound('Invalid or inactive TPO reference code.');
+    }
+
+    return {
+      valid: true,
+      referralCode: tpo.referralCode,
+      tpoName: tpo.name,
+      college: tpo.college,
+    };
+  }
+
   /**
    * Register a new Student or Trainer.
    * @param {object} dto - Validated registration payload
@@ -29,6 +96,8 @@ class AuthService {
         [{ field: 'email', message: 'This email is already in use.' }],
       );
     }
+
+    const referredTpo = await this.resolveActiveTpoByReferralCode(dto.referralCode);
 
     const passwordHash = await hashPassword(dto.password);
     const roleName = 'STUDENT';
@@ -51,6 +120,8 @@ class AuthService {
           passwordHash,
           status: 'PENDING_VERIFICATION',
           emailVerified: false,
+          referredByTpoId: referredTpo?.id || null,
+          referralCodeUsed: referredTpo?.referralCode || null,
         },
       });
 
@@ -89,6 +160,7 @@ class AuthService {
       roles: [roleName],
       status: result.status,
       emailVerified: result.emailVerified,
+      referralCodeUsed: result.referralCodeUsed || null,
     };
   }
 
@@ -103,6 +175,7 @@ class AuthService {
     const user = await prisma.user.findUnique({
       where: { email: email.toLowerCase() },
       include: {
+        trainerProfile: true,
         userRoles: {
           include: {
             role: {
@@ -153,6 +226,7 @@ class AuthService {
 
     return {
       user: {
+        _id: user.id,
         id: user.id,
         name: user.name,
         email: user.email,
@@ -160,6 +234,11 @@ class AuthService {
         emailVerified: user.emailVerified,
         roles,
         permissions: Array.from(permissionSet),
+        ...pickProfile(user),
+        authProvider: user.authProvider,
+        trainerProfile: user.trainerProfile || null,
+        createdAt: user.createdAt,
+        updatedAt: user.updatedAt,
       },
       accessToken,
       rawRefreshToken,
@@ -201,9 +280,14 @@ class AuthService {
 
     try {
       const rawResetToken = await tokenService.createPasswordResetToken(user.id);
-      logger.info(`[Auth] Password reset token created for ${user.email}: ${rawResetToken}`);
-      // In production with SMTP configured:
-      // await sendEmail({ to: user.email, template: 'reset-password', payload: { token: rawResetToken } });
+      const emailJob = await sendPasswordResetEmail(
+        user.email,
+        user.name || 'there',
+        rawResetToken,
+      );
+      if (emailJob?.status === 'FAILED') {
+        logger.warn(`Failed to dispatch password reset email for ${user.email}`);
+      }
     } catch (err) {
       logger.warn(`Failed to dispatch password reset email for ${user.email}:`, err.message);
     }
@@ -322,6 +406,7 @@ class AuthService {
     }
 
     return {
+      _id: user.id,
       id: user.id,
       name: user.name,
       email: user.email,
@@ -329,11 +414,226 @@ class AuthService {
       emailVerified: user.emailVerified,
       roles,
       permissions: Array.from(permissionSet),
+      ...pickProfile(user),
+      authProvider: user.authProvider,
       trainerProfile: user.trainerProfile || null,
       createdAt: user.createdAt,
       updatedAt: user.updatedAt,
     };
   }
+
+  /**
+   * Self-service profile update (PATCH /auth/me).
+   * @param {string} userId
+   * @param {object} dto - validated by updateMeSchema (no email/roles/status/password)
+   */
+  async updateMe(userId, dto) {
+    const { trainerProfile, ...fields } = dto;
+
+    const data = {};
+    for (const key of PROFILE_FIELDS) {
+      if (fields[key] === undefined) continue;
+      const value = fields[key];
+      data[key] = value === '' || value === null ? null : String(value);
+    }
+    if (fields.name !== undefined) data.name = fields.name;
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { userRoles: { include: { role: true } }, trainerProfile: true },
+    });
+    if (!user) throw ApiError.unauthorized('UNAUTHENTICATED', 'User not found.');
+
+    const isTrainer = user.userRoles.some((ur) => ur.role?.name === 'TRAINER');
+
+    await prisma.$transaction(async (tx) => {
+      if (Object.keys(data).length > 0) {
+        await tx.user.update({ where: { id: userId }, data });
+      }
+
+      if (trainerProfile && isTrainer) {
+        const tp = {};
+        for (const key of TRAINER_PROFILE_FIELDS) {
+          if (trainerProfile[key] === undefined) continue;
+          const v = trainerProfile[key];
+          if (key === 'resumeSize') tp[key] = v === null ? null : Number(v);
+          else tp[key] = v === '' || v === null ? null : String(v);
+        }
+        if (trainerProfile.resumeName === '' || trainerProfile.resumeName === null) {
+          tp.resumeUrl = null;
+          tp.resumeKey = null;
+          tp.resumeMimeType = null;
+        }
+        if (Object.keys(tp).length > 0) {
+          await tx.trainerProfile.upsert({
+            where: { userId },
+            update: tp,
+            create: {
+              userId,
+              domain: tp.domain || '',
+              experience: tp.experience || '',
+              ...tp,
+            },
+          });
+        }
+      }
+    });
+
+    invalidateAuthUserCache(userId);
+    logger.info(`[Auth] Profile updated for user ${userId}`);
+    return this.getMe(userId);
+  }
+
+  /**
+   * Persist an uploaded avatar URL for the current user (POST /auth/me/avatar).
+   */
+  async setAvatarUrl(userId, avatarUrl) {
+    const existing = await prisma.user.findUnique({ where: { id: userId }, select: { id: true } });
+    if (!existing) throw ApiError.unauthorized('UNAUTHENTICATED', 'User not found.');
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: { avatarUrl: avatarUrl || null },
+    });
+
+    invalidateAuthUserCache(userId);
+    logger.info(`[Auth] Avatar uploaded for user ${userId}`);
+    return this.getMe(userId);
+  }
+
+  /**
+   * Persist an uploaded resume on the trainer's profile (POST /auth/me/resume).
+   */
+  async setTrainerResume(userId, { resumeUrl, resumeKey, resumeName, resumeMimeType, resumeSize }) {
+    const existing = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { userRoles: { include: { role: true } }, trainerProfile: true },
+    });
+    if (!existing) throw ApiError.unauthorized('UNAUTHENTICATED', 'User not found.');
+
+    const isTrainer = existing.userRoles.some((ur) => ur.role?.name === 'TRAINER');
+    if (!isTrainer) {
+      throw ApiError.forbidden('FORBIDDEN', 'Only trainer accounts can upload a trainer resume.');
+    }
+
+    const previousResumeKey = existing.trainerProfile?.resumeKey || null;
+
+    await prisma.trainerProfile.upsert({
+      where: { userId },
+      update: { resumeUrl, resumeKey, resumeName, resumeMimeType, resumeSize },
+      create: {
+        userId,
+        domain: '',
+        experience: '',
+        resumeUrl,
+        resumeKey,
+        resumeName,
+        resumeMimeType,
+        resumeSize,
+      },
+    });
+
+    invalidateAuthUserCache(userId);
+    logger.info(`[Auth] Trainer resume uploaded for user ${userId}`);
+    return {
+      user: await this.getMe(userId),
+      previousResumeKey,
+    };
+  }
+
+  /**
+   * Sign in (or sign up) with Google (POST /auth/google).
+   * New users become ACTIVE, email-verified STUDENTs with an unusable password.
+   * @param {{ credential?: string, code?: string }} payload
+   * @param {{ ipAddress?: string, userAgent?: string }} metadata
+   */
+  async loginWithGoogle(payload, metadata = {}) {
+    const profile = await googleAuthService.verify(payload);
+    const email = profile.email.toLowerCase();
+
+    let user = await prisma.user.findUnique({ where: { email } });
+
+    if (user) {
+      if (user.status === 'SUSPENDED') {
+        throw ApiError.forbidden('ACCOUNT_SUSPENDED', 'Your account has been suspended. Please contact support.');
+      }
+      const updates = {};
+      if (!user.googleId) updates.googleId = profile.sub;
+      if (!user.emailVerified) updates.emailVerified = true;
+      if (user.status === 'PENDING_VERIFICATION') updates.status = 'ACTIVE';
+      if (!user.avatarUrl && profile.picture) updates.avatarUrl = profile.picture;
+      if (Object.keys(updates).length > 0) {
+        user = await prisma.user.update({ where: { id: user.id }, data: updates });
+      }
+    } else {
+      const referredTpo = await this.resolveActiveTpoByReferralCode(payload.referralCode);
+      const roleRecord = await prisma.roleModel.findUnique({ where: { name: 'STUDENT' } });
+      if (!roleRecord) {
+        throw ApiError.internal('System role "STUDENT" is not configured. Please run seed script.');
+      }
+      // Random, never-disclosed password: the account can still set one via "forgot password".
+      const passwordHash = await hashPassword(crypto.randomBytes(32).toString('hex'));
+      user = await prisma.$transaction(async (tx) => {
+        const createdUser = await tx.user.create({
+          data: {
+            name: profile.name || email.split('@')[0],
+            email,
+            passwordHash,
+            status: 'ACTIVE',
+            emailVerified: true,
+            googleId: profile.sub,
+            authProvider: 'GOOGLE',
+            avatarUrl: profile.picture || null,
+            referredByTpoId: referredTpo?.id || null,
+            referralCodeUsed: referredTpo?.referralCode || null,
+          },
+        });
+        await tx.userRole.create({ data: { userId: createdUser.id, roleId: roleRecord.id } });
+        return createdUser;
+      });
+      logger.info(`[Auth] New Google account created for ${email}`);
+    }
+
+    const me = await this.getMe(user.id);
+    const { accessToken, rawRefreshToken } = await tokenService.createSession(
+      { id: me.id, email: me.email, roles: me.roles },
+      metadata,
+    );
+
+    return { user: me, accessToken, rawRefreshToken };
+  }
+}
+
+const PROFILE_FIELDS = [
+  'avatarUrl',
+  'phone',
+  'headline',
+  'bio',
+  'location',
+  'college',
+  'degree',
+  'graduationYear',
+  'department',
+  'organization',
+  'linkedinUrl',
+  'portfolioUrl',
+];
+
+const TRAINER_PROFILE_FIELDS = [
+  'domain',
+  'experience',
+  'organization',
+  'linkedinUrl',
+  'resumeName',
+  'resumeSize',
+  'resumeUrl',
+  'bio',
+];
+
+function pickProfile(user) {
+  const out = {};
+  for (const key of PROFILE_FIELDS) out[key] = user[key] ?? null;
+  return out;
 }
 
 module.exports = new AuthService();

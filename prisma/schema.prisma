@@ -20,6 +20,7 @@ enum RoleName {
   STUDENT
   TRAINER
   ADMIN
+  TPO
 }
 
 enum TokenType {
@@ -87,12 +88,14 @@ enum ReviewStatus {
   APPROVED
   CHANGES_REQUESTED
   REJECTED
+  ESCALATED
 }
 
 enum ReviewDecision {
   APPROVED
   CHANGES_REQUESTED
   REJECTED
+  ESCALATED
 }
 
 enum TeamStatus {
@@ -120,6 +123,17 @@ enum EmailStatus {
   FAILED
 }
 
+enum TrainerApplicationStatus {
+  PENDING
+  APPROVED
+}
+
+enum ChangeRequestStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
 // ─── Models ──────────────────────────────────────────────────────────────────
 
 model User {
@@ -131,9 +145,34 @@ model User {
   trainerProfile TrainerProfile?
   status        UserStatus @default(PENDING_VERIFICATION)
   emailVerified Boolean    @default(false)
+
+  // Editable profile fields (PATCH /auth/me)
+  avatarUrl      String? @db.Text
+  phone          String?
+  headline       String?
+  bio            String? @db.Text
+  location       String?
+  college        String?
+  degree         String?
+  graduationYear String?
+  department     String?
+  organization   String?
+  linkedinUrl    String?
+  portfolioUrl   String?
+
+  // Social sign-in (POST /auth/google)
+  googleId     String? @unique
+  authProvider String  @default("LOCAL")
+
+  // TPO Referral Tracking
+  referredByTpoId  String?
+  referralCodeUsed String?
+
   createdAt     DateTime   @default(now())
   updatedAt     DateTime   @updatedAt
 
+  referredByTpo      Tpo?                @relation("TpoReferredStudents", fields: [referredByTpoId], references: [id], onDelete: SetNull)
+  createdTpos        Tpo[]               @relation("TpoCreatedBy")
   authTokens         AuthToken[]
   assessmentAttempts AssessmentAttempt[]
   quotes             Quote[]
@@ -148,9 +187,17 @@ model User {
   tokens             Token[]
   auditLogs          AuditLog[]
   sopAccessLogs      SopAccessLog[]
-  taskSubmissions    TaskSubmission[]    @relation("Submitter")
-  reviews            Review[]            @relation("Reviewer")
+  taskSubmissions             TaskSubmission[]     @relation("Submitter")
+  reviews                     Review[]             @relation("Reviewer")
+  reviewedTrainerApplications TrainerApplication[] @relation("TrainerApplicationReviewer")
+  createdTrainerApplications  TrainerApplication[] @relation("TrainerApplicationCreatedUser")
+  notifications               Notification[]
+  trainerChangeRequestsAsStudent TrainerChangeRequest[] @relation("ChangeRequestStudent")
+  trainerChangeRequestsResolved  TrainerChangeRequest[] @relation("ChangeRequestResolver")
 
+  @@index([status])
+  @@index([createdAt])
+  @@index([referredByTpoId])
   @@map("users")
 }
 
@@ -224,6 +271,8 @@ model Domain {
   projects          Project[]
   questions         DomainQuestion[]
 
+  @@index([status])
+  @@index([createdAt])
   @@map("domains")
 }
 
@@ -266,9 +315,10 @@ model Project {
   createdAt          DateTime      @default(now())
   updatedAt          DateTime      @updatedAt
 
-  domain             Domain        @relation(fields: [domainId], references: [id], onDelete: Cascade)
-  designation        Designation?  @relation(fields: [designationId], references: [id], onDelete: SetNull)
-  enrollments        Enrollment[]  @relation("AssignedProject")
+  domain             Domain             @relation(fields: [domainId], references: [id], onDelete: Cascade)
+  designation        Designation?       @relation(fields: [designationId], references: [id], onDelete: SetNull)
+  enrollments        Enrollment[]       @relation("AssignedProject")
+  scheduleTemplates  ScheduleTemplate[]
 
   @@index([domainId])
   @@index([designationId])
@@ -277,13 +327,14 @@ model Project {
 }
 
 model InternshipPlan {
-  id             String        @id @default(uuid())
-  designationId  String
-  domainId       String
-  durationMonths Int
-  basePrice      Int // integer paise
-  currency       String        @default("INR")
-  status         PublishStatus @default(DRAFT)
+  id              String        @id @default(uuid())
+  designationId   String
+  domainId        String
+  durationMonths  Int
+  basePrice       Int // integer paise
+  discountPercent Float         @default(0)
+  currency        String        @default("INR")
+  status          PublishStatus @default(DRAFT)
   createdBy      String?
   updatedBy      String?
   createdAt      DateTime      @default(now())
@@ -419,6 +470,7 @@ model Enrollment {
   taskProgress       TaskProgress[]
   termsAcceptances   TermsAcceptance[]
   trainerAssignments TrainerAssignment[]
+  trainerChangeRequests TrainerChangeRequest[]
   sopAccessLogs      SopAccessLog[]
   certificate        Certificate?      @relation("EnrollmentCertificate")
 
@@ -426,6 +478,8 @@ model Enrollment {
   @@index([teamId])
   @@index([planId])
   @@index([projectId])
+  @@index([status])
+  @@index([createdAt])
   @@map("enrollments")
 }
 
@@ -465,6 +519,8 @@ model Payment {
   @@index([userId])
   @@index([status])
   @@index([expiresAt])
+  @@index([flagged])
+  @@index([createdAt])
   @@map("payments")
 }
 
@@ -487,6 +543,8 @@ model ScheduleTemplate {
   id             String         @id @default(uuid())
   designationId  String
   domainId       String
+  projectId      String?
+  track          String?
   durationMonths Int
   version        Int
   status         ScheduleStatus @default(DRAFT)
@@ -498,10 +556,12 @@ model ScheduleTemplate {
 
   designation     Designation      @relation(fields: [designationId], references: [id])
   domain          Domain           @relation(fields: [domainId], references: [id])
+  project         Project?         @relation(fields: [projectId], references: [id], onDelete: SetNull)
   taskDefinitions TaskDefinition[]
   enrollments     Enrollment[]
 
   @@index([designationId, domainId, durationMonths])
+  @@index([projectId, track, durationMonths])
   @@map("schedule_templates")
 }
 
@@ -651,11 +711,13 @@ model TeamMember {
 }
 
 model GithubConnection {
-  id            String   @id @default(uuid())
-  userId        String   @unique
+  id             String   @id @default(uuid())
+  userId         String   @unique
+  githubId       String?
   githubUsername String
-  scopes        Json     @default("[]")
-  connectedAt   DateTime @default(now())
+  accessToken    String?  @db.Text
+  scopes         Json     @default("[]")
+  connectedAt    DateTime @default(now())
 
   user User @relation(fields: [userId], references: [id])
 
@@ -793,21 +855,58 @@ model RolePermission {
 // --- Trainer extended profile -------------------------------------------------
 
 model TrainerProfile {
-  id           String   @id @default(uuid())
-  userId       String   @unique
-  domain       String
-  experience   String
-  linkedinUrl  String?
-  organization String?
-  resumeUrl    String?
-  bio          String?
-  isApproved   Boolean  @default(false)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id             String   @id @default(uuid())
+  userId         String   @unique
+  domain         String
+  experience     String
+  linkedinUrl    String?
+  organization   String?
+  resumeUrl      String?
+  resumeKey      String?
+  resumeName     String?
+  resumeMimeType String?
+  resumeSize     Int?
+  bio            String?
+  isApproved     Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@map("trainer_profiles")
+}
+
+// --- Trainer Join Requests (public application -> admin review) ---------------
+
+model TrainerApplication {
+  id             String                   @id @default(uuid())
+  fullName       String
+  email          String
+  phone          String
+  linkedinUrl    String
+  organization   String
+  domain         String
+  experience     String
+  bio            String?                  @db.Text
+  resumeUrl      String
+  resumeKey      String
+  resumeName     String
+  resumeMimeType String
+  resumeSize     Int
+  status         TrainerApplicationStatus @default(PENDING)
+  reviewedById   String?
+  reviewedAt     DateTime?
+  createdUserId  String?
+  createdAt      DateTime                 @default(now())
+  updatedAt      DateTime                 @updatedAt
+
+  reviewedBy  User? @relation("TrainerApplicationReviewer", fields: [reviewedById], references: [id], onDelete: SetNull)
+  createdUser User? @relation("TrainerApplicationCreatedUser", fields: [createdUserId], references: [id], onDelete: SetNull)
+
+  @@index([status])
+  @@index([email])
+  @@index([createdAt])
+  @@map("trainer_applications")
 }
 
 // --- Token (refresh + email verify + password reset) -------------------------
@@ -831,4 +930,76 @@ model Token {
   @@index([tokenHash])
   @@index([type, revoked])
   @@map("tokens")
+}
+
+// --- In-App Notifications ----------------------------------------------------
+
+model Notification {
+  id        String   @id @default(uuid())
+  userId    String
+  type      String
+  title     String
+  message   String   @db.Text
+  link      String?
+  isRead    Boolean  @default(false)
+  metadata  Json?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@index([userId, createdAt])
+  @@map("notifications")
+}
+
+// --- TPO (Training & Placement Officer) Referral Codes ----------------------
+
+// --- Trainer Change Requests (student submits, admin resolves) ----------------
+
+model TrainerChangeRequest {
+  id                 String              @id @default(uuid())
+  studentId          String
+  enrollmentId       String
+  currentTrainerId   String?
+  reason             String              @db.Text
+  mobile             String?
+  status             ChangeRequestStatus @default(PENDING)
+  newTrainerId       String?
+  resolvedById       String?
+  resolvedAt         DateTime?
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  student     User       @relation("ChangeRequestStudent", fields: [studentId], references: [id], onDelete: Cascade)
+  enrollment  Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  resolvedBy  User?      @relation("ChangeRequestResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@index([studentId])
+  @@index([enrollmentId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("trainer_change_requests")
+}
+
+// --- TPO (Training & Placement Officer) Referral Codes ----------------------
+
+model Tpo {
+  id           String   @id @default(uuid())
+  name         String
+  college      String
+  email        String
+  phone        String
+  referralCode String   @unique
+  isActive     Boolean  @default(true)
+  createdById  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  createdBy        User?  @relation("TpoCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  referredStudents User[] @relation("TpoReferredStudents")
+
+  @@index([isActive])
+  @@index([email])
+  @@index([createdAt])
+  @@map("tpos")
 }

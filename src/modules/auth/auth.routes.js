@@ -2,7 +2,9 @@
 
 const { Router } = require('express');
 const authController = require('./auth.controller');
-const { authenticate } = require('../../common/guards');
+const { authenticate, authorize } = require('../../common/guards');
+const { ROLES } = require('../../common/constants');
+const { resumeUploadMiddleware } = require('../trainer-applications/trainer-applications.controller');
 const { createAuthLimiter, createLoginLimiter } = require('../../config/rate-limit.config');
 const { validate } = require('../../common/pipes');
 const {
@@ -16,11 +18,19 @@ const {
   verifyRegistrationOtpSchema,
   loginOtpSchema,
   verifyResetOtpSchema,
+  updateMeSchema,
+  googleLoginSchema,
 } = require('./dto');
 
 const router = Router();
 
 // Public registration routes with validation & rate limiting
+router.get(
+  '/referral-code/:code',
+  createAuthLimiter(),
+  authController.validateReferralCode,
+);
+
 router.post(
   '/register/student',
   createAuthLimiter(),
@@ -45,6 +55,13 @@ router.post(
 router.post(
   '/logout',
   authController.logout,
+);
+
+router.post(
+  '/google',
+  createLoginLimiter(),
+  validate(googleLoginSchema),
+  authController.loginWithGoogle,
 );
 
 router.post(
@@ -132,6 +149,28 @@ router.get(
   '/me',
   authenticate,
   authController.getMe,
+);
+
+router.patch(
+  '/me',
+  authenticate,
+  validate(updateMeSchema),
+  authController.updateMe,
+);
+
+router.post(
+  '/me/avatar',
+  authenticate,
+  authController.avatarUploadMiddleware,
+  authController.uploadAvatar,
+);
+
+router.post(
+  '/me/resume',
+  authenticate,
+  authorize(ROLES.TRAINER),
+  resumeUploadMiddleware,
+  authController.uploadResume,
 );
 
 module.exports = router;

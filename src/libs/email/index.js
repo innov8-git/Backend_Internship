@@ -278,5 +278,10 @@ module.exports = {
   sendTrainerWelcomeEmail,
   sendPaymentSuccessEmail,
   sendPaymentFailedEmail,
+  sendCertificateIssuedEmail,
+  sendTeamInviteEmail,
+  sendProjectAssignedEmail,
+  sendTaskSubmittedEmail,
+  sendTaskReviewedEmail,
   getTransporter,
 };
