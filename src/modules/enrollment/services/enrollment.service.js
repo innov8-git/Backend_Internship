@@ -151,6 +151,20 @@ class EnrollmentService {
       }
     }
 
+    // Alert admins that a new paid enrollment needs manual project & trainer assignment
+    try {
+      const { notifyAdmins } = require('../../notifications/services/notifications.service');
+      await notifyAdmins({
+        type: 'ENROLLMENT_NEEDS_ALLOCATION',
+        title: `New active enrollment: ${enrollment.user?.name || 'Student'}`,
+        message: `${enrollment.user?.name || 'A student'} completed payment. Assign their capstone project and mentor.`,
+        link: '/admin/project-assignments',
+        metadata: { enrollmentId: enrollment.id, userId: enrollment.userId },
+      });
+    } catch (notifErr) {
+      logger.warn(`[EnrollmentService] Admin notification error: ${notifErr.message}`);
+    }
+
     // Send Payment Success Email
     if (updatedEnrollment.user) {
       try {

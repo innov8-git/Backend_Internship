@@ -17,6 +17,7 @@ router.get('/enrollments/:id', authenticate, enrollmentController.getEnrollmentB
 
 // Payments (mock completion & legacy webhooks, orders are handled by paymentRoutes)
 router.post('/payments/mock/complete', authenticate, enrollmentController.completeMockPayment);
+router.post('/payments/hdfc-checkout', optionalAuth, enrollmentController.initiateHdfcCheckout);
 router.post('/payments/demo-checkout', optionalAuth, enrollmentController.completeDemoCheckout);
 router.post('/payments/webhooks/:provider', enrollmentController.handlePaymentWebhook);
 

@@ -19,14 +19,11 @@ const {
   TEAM_STATUS,
   MEMBER_STATUS,
 } = require('../../common/constants');
-<<<<<<< HEAD
-=======
 const { sendPaymentSuccessEmail } = require('../../libs/email');
 const { computeTeamReadiness } = require('../teams/teams.controller');
 const { notifyAdmins } = require('../notifications/services/notifications.service');
 const { normalizeReferralCode } = require('../admin/services/tpo-code.util');
 const { InternshipsService } = require('../internships/services/internships.service');
->>>>>>> 972d1255389917bf0ec081c05299207c5c2e0552
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
 const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
@@ -646,132 +643,6 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
   created(res, result);
 });
 
-<<<<<<< HEAD
-=======
-async function activateEnrollmentEngine(enrollmentId) {
-  const enrollment = await prisma.enrollment.findUnique({
-    where: { id: enrollmentId },
-    include: { plan: true, user: true },
-  });
-  if (!enrollment || enrollment.status !== ENROLLMENT_STATUS.PENDING_PAYMENT) return enrollment;
-
-  let template = null;
-  if (enrollment.scheduleTemplateId) {
-    template = await prisma.scheduleTemplate.findUnique({
-      where: { id: enrollment.scheduleTemplateId },
-    });
-  }
-  if (!template && enrollment.plan) {
-    template = await prisma.scheduleTemplate.findFirst({
-      where: {
-        designationId: enrollment.plan.designationId,
-        domainId: enrollment.plan.domainId,
-        durationMonths: enrollment.plan.durationMonths,
-        projectId: null,
-        status: SCHEDULE_STATUS.PUBLISHED,
-      },
-      orderBy: { version: 'desc' },
-    });
-  }
-
-  const updatedEnrollment = await prisma.enrollment.update({
-    where: { id: enrollmentId },
-    data: {
-      status: ENROLLMENT_STATUS.ACTIVE,
-      paymentStatus: PAYMENT_STATUS.SUCCESS,
-      activatedAt: new Date(),
-      scheduleTemplateId: template ? template.id : enrollment.scheduleTemplateId,
-      scheduleVersion: template ? template.version : enrollment.scheduleVersion,
-    },
-  });
-
-  // For team enrollments, only activate the team and seed shared tasks once readiness is met
-  let shouldSeedTasks = true;
-  if (enrollment.teamId) {
-    const team = await prisma.team.findUnique({
-      where: { id: enrollment.teamId },
-      include: { members: { include: { user: true } }, plan: true },
-    });
-    if (team) {
-      const readiness = await computeTeamReadiness(team);
-      if (readiness.ready) {
-        await prisma.team.update({
-          where: { id: enrollment.teamId },
-          data: { status: TEAM_STATUS.ACTIVE },
-        });
-      } else {
-        shouldSeedTasks = false;
-      }
-    }
-  }
-
-  // Create progress records for tasks (deduplicating by teamId for team enrollments)
-  // Note: Projects are manually assigned by Admin via /admin/project-assignments (no auto-assign).
-  if (template && shouldSeedTasks) {
-    const tasks = await prisma.taskDefinition.findMany({
-      where: { templateId: template.id },
-      orderBy: { sequence: 'asc' },
-    });
-
-    const templateTaskIds = new Set(tasks.map((t) => t.id));
-
-    for (const task of tasks) {
-      let prerequisites = [];
-      if (task.prerequisiteTaskIds) {
-        prerequisites = Array.isArray(task.prerequisiteTaskIds)
-          ? task.prerequisiteTaskIds
-          : JSON.parse(task.prerequisiteTaskIds || '[]');
-      }
-      const validPrereqs = prerequisites.filter((pid) => templateTaskIds.has(pid));
-      const initialStatus = validPrereqs.length > 0 ? TASK_STATUS.LOCKED : TASK_STATUS.AVAILABLE;
-
-      const existingProgress = await prisma.taskProgress.findFirst({
-        where: enrollment.teamId
-          ? { teamId: enrollment.teamId, taskId: task.id }
-          : { enrollmentId: enrollment.id, taskId: task.id },
-      });
-
-      if (!existingProgress) {
-        await prisma.taskProgress.create({
-          data: {
-            enrollmentId: enrollment.id,
-            teamId: enrollment.teamId || null,
-            taskId: task.id,
-            status: initialStatus,
-          },
-        });
-      }
-    }
-  }
-
-  // Alert admins that a new paid enrollment needs manual project & trainer assignment
-  await notifyAdmins({
-    type: 'ENROLLMENT_NEEDS_ALLOCATION',
-    title: `New active enrollment: ${enrollment.user?.name || 'Student'}`,
-    message: `${enrollment.user?.name || 'A student'} completed payment. Assign their capstone project and mentor.`,
-    link: '/admin/project-assignments',
-    metadata: { enrollmentId: enrollment.id, userId: enrollment.userId },
-  });
-
-  // Queue / Send payment success email
-  if (enrollment.user) {
-    try {
-      const snap = enrollment.priceSnapshot || {};
-      await sendPaymentSuccessEmail(
-        enrollment.user.email,
-        enrollment.user.name,
-        enrollment.id,
-        snap.payableAmount ? (snap.payableAmount / 100).toFixed(2) : '0',
-      );
-    } catch (err) {
-      logger.warn('Failed to send payment success email:', err.message);
-    }
-  }
-
-  return updatedEnrollment;
-}
-
->>>>>>> 972d1255389917bf0ec081c05299207c5c2e0552
 const completeMockPayment = asyncHandler(async (req, res) => {
   const { orderId, outcome } = req.body;
   const normalizedOutcome = String(outcome || '').trim().toLowerCase();
@@ -856,7 +727,7 @@ const completeMockPayment = asyncHandler(async (req, res) => {
   ok(res, { status: PAYMENT_STATUS.SUCCESS });
 });
 
-const completeDemoCheckout = asyncHandler(async (req, res) => {
+const prepareModalCheckoutData = async (body, authUser) => {
   const {
     fullName,
     email,
@@ -872,10 +743,10 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
     referralCode,
     internshipId,
     companyName,
-  } = req.body;
+  } = body;
 
   if (!email || !String(email).trim()) {
-    throw ApiError.badRequest('EMAIL_REQUIRED', 'Email address is required for demo checkout.');
+    throw ApiError.badRequest('EMAIL_REQUIRED', 'Email address is required for checkout.');
   }
 
   // Validate optional TPO referral code before creating enrollment or payment
@@ -907,8 +778,8 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
 
   // 1. Resolve or create user
   let user = null;
-  if (req.user?.id) {
-    user = await prisma.user.findUnique({ where: { id: req.user.id } });
+  if (authUser?.id) {
+    user = await prisma.user.findUnique({ where: { id: authUser.id } });
   }
   if (!user) {
     user = await prisma.user.findUnique({ where: { email: cleanEmail } });
@@ -1051,14 +922,14 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
   const resolvedQuote =
     internshipId || companyName
       ? InternshipsService.getQuote({
-          internshipId,
-          companyName,
-          domainName: domain?.name || domainName,
-          projectId: project?.id || projectId,
-          projectTitle: project?.title || projectTitle,
-          projectSlug: project?.slug,
-          durationMonths: durMonths,
-        })
+        internshipId,
+        companyName,
+        domainName: domain?.name || domainName,
+        projectId: project?.id || projectId,
+        projectTitle: project?.title || projectTitle,
+        projectSlug: project?.slug,
+        durationMonths: durMonths,
+      })
       : null;
   const amount =
     resolvedQuote && Number.isFinite(resolvedQuote.payablePaise)
@@ -1067,13 +938,101 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
         ? Number(rawAmount)
         : 169900;
 
+  const normalizedTrack = String(track || 'web').toLowerCase() === 'app' ? 'app' : 'web';
+
+  return {
+    user,
+    domain,
+    durMonths,
+    plan,
+    project,
+    resolvedQuote,
+    amount,
+    normalizedTrack,
+    referredTpo,
+  };
+};
+
+const initiateHdfcCheckout = asyncHandler(async (req, res) => {
+  const {
+    user,
+    plan,
+    project,
+    resolvedQuote,
+    amount,
+    normalizedTrack,
+    referredTpo,
+  } = await prepareModalCheckoutData(req.body, req.user);
+
+  const latestTerms = await prisma.termsVersion.findFirst({
+    orderBy: { version: 'desc' },
+  });
+
+  const enrollment = await prisma.enrollment.create({
+    data: {
+      userId: user.id,
+      planId: plan.id,
+      projectId: project ? project.id : null,
+      track: normalizedTrack,
+      status: ENROLLMENT_STATUS.PENDING_PAYMENT,
+      paymentStatus: PAYMENT_STATUS.CREATED,
+      termsAcceptedVersion: latestTerms ? latestTerms.version : null,
+      projectAssignedAt: project ? new Date() : null,
+      priceSnapshot: {
+        amount,
+        basePrice: resolvedQuote?.basePrice ? resolvedQuote.basePrice * 100 : amount,
+        discountPercent: resolvedQuote?.concessionPercent || 0,
+        currency: 'INR',
+        discount: resolvedQuote?.discountAmount ? resolvedQuote.discountAmount * 100 : 0,
+        payableAmount: amount,
+        ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
+      },
+    },
+  });
+
+  if (latestTerms) {
+    await prisma.termsAcceptance.create({
+      data: {
+        userId: user.id,
+        enrollmentId: enrollment.id,
+        termsVersion: latestTerms.version,
+        ipAddress: req.ip || null,
+        userAgent: req.get('user-agent') || null,
+      },
+    });
+  }
+
+  const orderResult = await paymentService.createOrder({
+    enrollmentId: enrollment.id,
+    user,
+    preferredProvider: 'hdfc',
+  });
+
+  created(res, {
+    ...orderResult,
+    enrollmentId: enrollment.id,
+  });
+});
+
+const completeDemoCheckout = asyncHandler(async (req, res) => {
+  const {
+    user,
+    domain,
+    durMonths,
+    plan,
+    project,
+    amount,
+    normalizedTrack,
+    referredTpo,
+  } = await prepareModalCheckoutData(req.body, req.user);
+
   // 7. Create Enrollment
   const enrollment = await prisma.enrollment.create({
     data: {
       userId: user.id,
       planId: plan.id,
       projectId: project ? project.id : null,
-      track: String(track || 'web').toLowerCase() === 'app' ? 'app' : 'web',
+      track: normalizedTrack,
       status: ENROLLMENT_STATUS.ACTIVE,
       paymentStatus: PAYMENT_STATUS.SUCCESS,
       activatedAt: new Date(),
@@ -1140,6 +1099,7 @@ module.exports = {
   getEnrollmentById,
   createPaymentOrder,
   completeMockPayment,
+  initiateHdfcCheckout,
   completeDemoCheckout,
   handlePaymentWebhook,
   activateEnrollmentEngine,
