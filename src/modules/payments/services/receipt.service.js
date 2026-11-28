@@ -33,6 +33,7 @@ class ReceiptService {
           { id: paymentId },
           { orderId: paymentId },
           { hdfcOrderId: paymentId },
+          { enrollmentId: paymentId },
         ],
       },
       include: {
@@ -138,7 +139,9 @@ class ReceiptService {
           'Professional Internship Program';
         const domainName = payment.enrollment?.plan?.domain?.name || 'Engineering & Technology';
         const durationMonths = payment.enrollment?.plan?.durationMonths || 3;
-        const totalAmount = Number(payment.amount || 0);
+        const rawAmount = Number(payment.amount || 0);
+        // Payments amount in database is stored in paise (e.g. 180000 = ₹1,800.00). Normalize to rupees:
+        const totalAmount = rawAmount > 500 ? Math.round((rawAmount / 100) * 100) / 100 : rawAmount;
         // Financials: GST inclusive calculation (18%)
         const baseAmount = Math.round((totalAmount / 1.18) * 100) / 100;
         const gstAmount = Math.round((totalAmount - baseAmount) * 100) / 100;

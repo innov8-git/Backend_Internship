@@ -219,7 +219,18 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     scheduleVersion: enrollment.scheduleVersion || null,
     priceSnapshot: enrollment.priceSnapshot,
     status: enrollment.status,
+    paymentId: latestPayment?.id || null,
     paymentStatus: latestPayment?.status || null,
+    payment: latestPayment
+      ? {
+          id: latestPayment.id,
+          orderId: latestPayment.orderId,
+          amount: latestPayment.amount,
+          currency: latestPayment.currency,
+          status: latestPayment.status,
+          receiptId: latestPayment.receiptId,
+        }
+      : null,
     termsAcceptedVersion: enrollment.termsAcceptedVersion || null,
     progress: progressCount || { approved: 0, total: 0 },
     certificateId: certificate?.id || null,

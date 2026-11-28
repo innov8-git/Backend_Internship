@@ -763,8 +763,20 @@ const listAdminPayments = asyncHandler(async (req, res) => {
 
   const isFlagged = flagged === 'true' ? true : flagged === 'false' ? false : undefined;
 
+  let statusFilter;
+  if (status) {
+    if (status === 'REFUNDED' || status === 'REFUND' || status === 'REFUND_PENDING') {
+      statusFilter = { in: [PAYMENT_STATUS.REFUNDED, PAYMENT_STATUS.REFUND_PENDING] };
+    } else {
+      statusFilter = status;
+    }
+  } else {
+    // Only display real, finalized payments to Admin (exclude abandoned draft CREATED / PENDING records)
+    statusFilter = { in: [PAYMENT_STATUS.SUCCESS, PAYMENT_STATUS.FAILED, PAYMENT_STATUS.REFUNDED, PAYMENT_STATUS.REFUND_PENDING] };
+  }
+
   const where = {
-    ...(status && { status }),
+    status: statusFilter,
     ...(isFlagged !== undefined && { flagged: isFlagged }),
     ...(from || to
       ? {
@@ -801,28 +813,42 @@ const listAdminPayments = asyncHandler(async (req, res) => {
     }),
   ]);
 
-  const rows = items.map((p) => ({
-    _id: p.id,
-    orderId: p.orderId,
-    enrollmentId: p.enrollmentId,
-    provider: p.provider,
-    amount: p.amount,
-    currency: p.currency,
-    status: p.status,
-    gatewayReference: p.gatewayReference,
-    flagged: p.flagged,
-    flagReason: p.flagReason,
-    createdAt: p.createdAt,
-    student: p.user ? { _id: p.user.id, name: p.user.name, email: p.user.email } : null,
-    plan: p.enrollment?.plan
-      ? {
-          _id: p.enrollment.plan.id,
-          designation: p.enrollment.plan.designation ? { _id: p.enrollment.plan.designation.id, name: p.enrollment.plan.designation.name } : null,
-          domain: p.enrollment.plan.domain ? { _id: p.enrollment.plan.domain.id, name: p.enrollment.plan.domain.name } : null,
-          durationMonths: p.enrollment.plan.durationMonths,
-        }
-      : null,
-  }));
+  const rows = items.map((p) => {
+    const studentInfo = p.user ? { _id: p.user.id, id: p.user.id, name: p.user.name, email: p.user.email } : null;
+    return {
+      _id: p.id,
+      id: p.id,
+      orderId: p.orderId,
+      hdfcOrderId: p.hdfcOrderId,
+      enrollmentId: p.enrollmentId,
+      provider: p.provider,
+      amount: p.amount,
+      currency: p.currency,
+      status: p.status,
+      gatewayReference: p.gatewayReference,
+      method: p.method,
+      receiptId: p.receiptId,
+      paidAt: p.paidAt,
+      refundId: p.refundId,
+      refundAmount: p.refundAmount,
+      refundStatus: p.refundStatus,
+      failureReason: p.failureReason,
+      flagged: p.flagged,
+      flagReason: p.flagReason,
+      createdAt: p.createdAt,
+      updatedAt: p.updatedAt,
+      user: studentInfo,
+      student: studentInfo,
+      plan: p.enrollment?.plan
+        ? {
+            _id: p.enrollment.plan.id,
+            designation: p.enrollment.plan.designation ? { _id: p.enrollment.plan.designation.id, name: p.enrollment.plan.designation.name } : null,
+            domain: p.enrollment.plan.domain ? { _id: p.enrollment.plan.domain.id, name: p.enrollment.plan.domain.name } : null,
+            durationMonths: p.enrollment.plan.durationMonths,
+          }
+        : null,
+    };
+  });
 
   ok(res, paginatedResponse(rows, total, page, limit));
 });
@@ -845,19 +871,33 @@ const getAdminPaymentById = asyncHandler(async (req, res) => {
 
   if (!payment) throw ApiError.notFound('Payment not found.');
 
+  const studentInfo = payment.user ? { _id: payment.user.id, id: payment.user.id, name: payment.user.name, email: payment.user.email } : null;
+
   ok(res, {
     _id: payment.id,
+    id: payment.id,
     orderId: payment.orderId,
+    hdfcOrderId: payment.hdfcOrderId,
     enrollmentId: payment.enrollmentId,
     provider: payment.provider,
     amount: payment.amount,
     currency: payment.currency,
     status: payment.status,
     gatewayReference: payment.gatewayReference,
+    method: payment.method,
+    receiptId: payment.receiptId,
+    paidAt: payment.paidAt,
+    refundId: payment.refundId,
+    refundAmount: payment.refundAmount,
+    refundStatus: payment.refundStatus,
+    failureReason: payment.failureReason,
     flagged: payment.flagged,
     flagReason: payment.flagReason,
     createdAt: payment.createdAt,
-    student: payment.user ? { _id: payment.user.id, name: payment.user.name, email: payment.user.email } : null,
+    updatedAt: payment.updatedAt,
+    user: studentInfo,
+    student: studentInfo,
+    enrollment: payment.enrollment,
     events: payment.events.map((ev) => ({
       _id: ev.id,
       type: ev.type,
