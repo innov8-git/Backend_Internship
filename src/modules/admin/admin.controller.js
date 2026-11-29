@@ -1073,14 +1073,15 @@ const listAdminPayments = asyncHandler(async (req, res) => {
 
   let statusFilter;
   if (status) {
-    if (status === 'REFUNDED' || status === 'REFUND' || status === 'REFUND_PENDING') {
+    const s = String(status).toUpperCase();
+    if (s === 'REFUNDED' || s === 'REFUND' || s === 'REFUND_PENDING') {
       statusFilter = { in: [PAYMENT_STATUS.REFUNDED, PAYMENT_STATUS.REFUND_PENDING] };
     } else {
-      statusFilter = status;
+      statusFilter = s;
     }
   } else {
-    // Only display real, finalized payments to Admin (exclude abandoned draft CREATED / PENDING records)
-    statusFilter = { in: [PAYMENT_STATUS.SUCCESS, PAYMENT_STATUS.FAILED, PAYMENT_STATUS.REFUNDED, PAYMENT_STATUS.REFUND_PENDING] };
+    // Display finalized and pending payments to Admin (exclude abandoned draft CREATED records)
+    statusFilter = { in: [PAYMENT_STATUS.SUCCESS, PAYMENT_STATUS.PENDING, PAYMENT_STATUS.FAILED, PAYMENT_STATUS.REFUNDED, PAYMENT_STATUS.REFUND_PENDING] };
   }
 
   const where = {
