@@ -32,6 +32,22 @@ const { paymentService } = require('../payments/services/payment.service');
 const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
 
 const QUOTE_TTL_HOURS = 24;
+const GITHUB_URL_PREFIX = 'https://github.com/';
+
+function normalizeOptionalGithubUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  return trimmed || null;
+}
+
+function extractGithubRepos(body = {}) {
+  const frontendGithubUrl = normalizeOptionalGithubUrl(body.frontendGithubUrl);
+  const backendGithubUrl = normalizeOptionalGithubUrl(body.backendGithubUrl);
+  const legacyGithubUrl = normalizeOptionalGithubUrl(body.githubUrl);
+  return {
+    frontendGithubUrl: frontendGithubUrl || legacyGithubUrl || null,
+    backendGithubUrl: backendGithubUrl || null,
+  };
+}
 
 // ─── Student: Submit a Change Trainer Request ────────────────────────────────
 
@@ -254,6 +270,8 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     progress: progressCount || { approved: 0, total: 0 },
     certificateId: certificate?.id || null,
     track: enrollment.track || 'web',
+    frontendGithubUrl: enrollment.priceSnapshot?.frontendGithubUrl || null,
+    backendGithubUrl: enrollment.priceSnapshot?.backendGithubUrl || null,
     projectId: enrollment.projectId || null,
     project: enrollment.project ? projectSummaryDto(enrollment.project) : null,
     projectAssignedAt: enrollment.projectAssignedAt || null,
@@ -1114,6 +1132,7 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
     referredTpo,
   } = await prepareModalCheckoutData(req.body, req.user);
 
+  const { frontendGithubUrl, backendGithubUrl } = extractGithubRepos(req.body);
   const latestTerms = await prisma.termsVersion.findFirst({
     orderBy: { version: 'desc' },
   });
@@ -1135,6 +1154,8 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
         currency: 'INR',
         discount: resolvedQuote?.discountAmount ? resolvedQuote.discountAmount * 100 : 0,
         payableAmount: amount,
+        ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
+        ...(backendGithubUrl ? { backendGithubUrl } : {}),
         ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
       },
     },
@@ -1179,6 +1200,8 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
     internshipId: resolvedInternshipId,
   } = await prepareModalCheckoutData(req.body, req.user);
 
+  const { frontendGithubUrl, backendGithubUrl } = extractGithubRepos(req.body);
+
   // 7. Create Enrollment
   const enrollment = await prisma.enrollment.create({
     data: {
@@ -1198,6 +1221,8 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
         designationName: resolvedDesignation || null,
         companyName: resolvedCompanyName || null,
         internshipId: resolvedInternshipId || null,
+        ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
+        ...(backendGithubUrl ? { backendGithubUrl } : {}),
         ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
       },
     },
@@ -1281,6 +1306,53 @@ const handlePaymentWebhook = asyncHandler(async (_req, res) => {
   ok(res, { received: true });
 });
 
+const updateEnrollmentRepositories = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const enrollment = await prisma.enrollment.findUnique({ where: { id } });
+  if (!enrollment) throw ApiError.notFound('Enrollment not found.');
+  if (enrollment.userId !== req.user.id) {
+    throw ApiError.forbidden('FORBIDDEN', 'You can only update repositories on your own enrollment.');
+  }
+
+  const { frontendGithubUrl, backendGithubUrl } = extractGithubRepos(req.body);
+  const errors = [];
+  if (frontendGithubUrl && !frontendGithubUrl.startsWith(GITHUB_URL_PREFIX)) {
+    errors.push({
+      field: 'frontendGithubUrl',
+      message: `Frontend repository URL must start with ${GITHUB_URL_PREFIX}`,
+    });
+  }
+  if (backendGithubUrl && !backendGithubUrl.startsWith(GITHUB_URL_PREFIX)) {
+    errors.push({
+      field: 'backendGithubUrl',
+      message: `Backend repository URL must start with ${GITHUB_URL_PREFIX}`,
+    });
+  }
+  if (errors.length > 0) throw ApiError.validationError(errors);
+
+  const prevSnapshot =
+    enrollment.priceSnapshot && typeof enrollment.priceSnapshot === 'object'
+      ? enrollment.priceSnapshot
+      : {};
+
+  const updated = await prisma.enrollment.update({
+    where: { id },
+    data: {
+      priceSnapshot: {
+        ...prevSnapshot,
+        frontendGithubUrl,
+        backendGithubUrl,
+      },
+    },
+  });
+
+  ok(res, {
+    enrollmentId: updated.id,
+    frontendGithubUrl,
+    backendGithubUrl,
+  });
+});
+
 module.exports = {
   getLatestTerms,
   acceptTerms,
@@ -1295,4 +1367,5 @@ module.exports = {
   handlePaymentWebhook,
   activateEnrollmentEngine,
   submitChangeTrainerRequest,
+  updateEnrollmentRepositories,
 };

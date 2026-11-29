@@ -20,6 +20,13 @@ jest.mock('../../src/database', () => ({
     },
     roleModel: {
       findUnique: jest.fn(),
+      create: jest.fn().mockResolvedValue({ id: 'role-tpo', name: 'TPO' }),
+    },
+    tpoEarning: {
+      groupBy: jest.fn().mockResolvedValue([]),
+    },
+    tpoPayout: {
+      aggregate: jest.fn().mockResolvedValue({ _sum: { amountPaise: 0 }, _count: { _all: 0 } }),
     },
     userRole: {
       create: jest.fn(),
@@ -110,6 +117,9 @@ describe('Admin TPO Controller', () => {
   });
 
   it('creates a TPO with generated initials code and logs audit event', async () => {
+    prisma.user.findUnique.mockResolvedValueOnce(null);
+    prisma.user.create.mockResolvedValueOnce({ id: 'tpo-user-1', email: 'rahul.tpo@pit.edu' });
+    prisma.$transaction.mockImplementationOnce(async (fn) => fn(prisma));
     prisma.tpo.findUnique.mockResolvedValue(null);
     prisma.tpo.create.mockImplementation(async ({ data }) => ({
       id: 'tpo-1',

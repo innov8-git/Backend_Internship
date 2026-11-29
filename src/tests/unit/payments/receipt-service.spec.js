@@ -87,6 +87,7 @@ describe('Unit: PDF Receipt Generator & Download (PAY-15)', () => {
             { id: 'non_existent_pay' },
             { orderId: 'non_existent_pay' },
             { hdfcOrderId: 'non_existent_pay' },
+            { enrollmentId: 'non_existent_pay' },
           ],
         },
         include: expect.any(Object),

@@ -17,6 +17,8 @@ jest.mock('../../database', () => ({
     },
     enrollment: {
       create: jest.fn(),
+      findUnique: jest.fn(),
+      update: jest.fn(),
     },
     payment: {
       create: jest.fn(),
@@ -47,7 +49,10 @@ jest.mock('../../libs/logger', () => ({
 const { prisma } = require('../../database');
 const { notifyAdmins } = require('../../modules/notifications/services/notifications.service');
 const { syncProjectTasksToEnrollment } = require('../../modules/admin/services/project-task-sync.service');
-const { completeDemoCheckout } = require('../../modules/enrollment/enrollment.controller');
+const {
+  completeDemoCheckout,
+  updateEnrollmentRepositories,
+} = require('../../modules/enrollment/enrollment.controller');
 
 function makeRes() {
   const res = {};
@@ -132,5 +137,66 @@ describe('Enrollment Admin Notification on New Student Enrollment', () => {
     await completeDemoCheckout(req, res, jest.fn());
 
     expect(res.status).toHaveBeenCalledWith(201);
+  });
+
+  it('stores frontendGithubUrl and backendGithubUrl in priceSnapshot during demo checkout', async () => {
+    const req = {
+      user: { id: 'stu-1' },
+      body: {
+        email: 'gayatri@example.com',
+        domainName: 'Banking',
+        projectTitle: 'ApexPay',
+        durationMonths: 1,
+        frontendGithubUrl: 'https://github.com/gayatri/apexpay-frontend',
+        backendGithubUrl: 'https://github.com/gayatri/apexpay-backend',
+      },
+    };
+    const res = makeRes();
+
+    await completeDemoCheckout(req, res, jest.fn());
+
+    expect(prisma.enrollment.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          priceSnapshot: expect.objectContaining({
+            frontendGithubUrl: 'https://github.com/gayatri/apexpay-frontend',
+            backendGithubUrl: 'https://github.com/gayatri/apexpay-backend',
+          }),
+        }),
+      }),
+    );
+  });
+
+  it('updates enrollment frontend and backend repository URLs via updateEnrollmentRepositories', async () => {
+    prisma.enrollment.findUnique.mockResolvedValue({
+      id: 'enr-1',
+      userId: 'stu-1',
+      priceSnapshot: { amount: 199900 },
+    });
+    prisma.enrollment.update.mockResolvedValue({ id: 'enr-1' });
+
+    const req = {
+      params: { id: 'enr-1' },
+      user: { id: 'stu-1' },
+      body: {
+        frontendGithubUrl: 'https://github.com/gayatri/fe-repo',
+        backendGithubUrl: 'https://github.com/gayatri/be-repo',
+      },
+    };
+    const res = makeRes();
+
+    await updateEnrollmentRepositories(req, res, jest.fn());
+
+    expect(prisma.enrollment.update).toHaveBeenCalledWith({
+      where: { id: 'enr-1' },
+      data: {
+        priceSnapshot: {
+          amount: 199900,
+          frontendGithubUrl: 'https://github.com/gayatri/fe-repo',
+          backendGithubUrl: 'https://github.com/gayatri/be-repo',
+        },
+      },
+    });
+    expect(res.status).toHaveBeenCalledWith(200);
   });
 });
