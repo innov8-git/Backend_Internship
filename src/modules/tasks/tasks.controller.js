@@ -91,18 +91,18 @@ function progressDto(progress, taskDef = null, scopeProgressList = null) {
     prerequisites,
     task: task
       ? {
-          _id: task.id,
-          title: task.title,
-          sequence: task.sequence,
-          dayNumber: task.dayNumber || null,
-          estimatedHours: task.estimatedHours || null,
-          requiresTrainerReview: task.requiresTrainerReview,
-        }
+        _id: task.id,
+        title: task.title,
+        sequence: task.sequence,
+        dayNumber: task.dayNumber || null,
+        estimatedHours: task.estimatedHours || null,
+        requiresTrainerReview: task.requiresTrainerReview,
+      }
       : null,
   };
 }
 
-function submissionDto(sub) {
+function submissionDto(sub, fallbackRepos = null) {
   if (!sub) return null;
   return {
     _id: sub.id,
@@ -111,6 +111,8 @@ function submissionDto(sub) {
     attemptNumber: sub.attemptNumber,
     description: sub.description,
     githubUrl: sub.githubUrl,
+    frontendGithubUrl: sub.frontendGithubUrl || fallbackRepos?.frontendGithubUrl || null,
+    backendGithubUrl: sub.backendGithubUrl || fallbackRepos?.backendGithubUrl || null,
     screenshots: parseJsonArray(sub.screenshots),
     submittedBy: sub.submittedBy
       ? { _id: sub.submittedBy.id, name: sub.submittedBy.name }
@@ -119,14 +121,14 @@ function submissionDto(sub) {
     submittedAt: sub.submittedAt,
     review: sub.review
       ? {
-          _id: sub.review.id,
-          decision: sub.review.decision,
-          feedback: sub.review.feedback,
-          reviewedAt: sub.review.reviewedAt,
-          trainer: sub.review.trainer
-            ? { _id: sub.review.trainer.id, name: sub.review.trainer.name }
-            : null,
-        }
+        _id: sub.review.id,
+        decision: sub.review.decision,
+        feedback: sub.review.feedback,
+        reviewedAt: sub.review.reviewedAt,
+        trainer: sub.review.trainer
+          ? { _id: sub.review.trainer.id, name: sub.review.trainer.name }
+          : null,
+      }
       : null,
   };
 }
@@ -379,6 +381,8 @@ const getTaskContent = asyncHandler(async (req, res) => {
       _id: enrollment.id,
       enrollmentType: enrollment.enrollmentType,
       teamId: enrollment.teamId || null,
+      frontendGithubUrl: enrollment.priceSnapshot?.frontendGithubUrl || null,
+      backendGithubUrl: enrollment.priceSnapshot?.backendGithubUrl || null,
     },
     team,
   });
@@ -442,7 +446,9 @@ const submitTask = asyncHandler(async (req, res) => {
 
   const files = req.files || [];
   const description = String(req.body.description || '').trim();
-  const githubUrl = String(req.body.githubUrl || '').trim();
+  const frontendGithubUrl = String(req.body.frontendGithubUrl || '').trim();
+  const backendGithubUrl = String(req.body.backendGithubUrl || '').trim();
+  const githubUrl = String(req.body.githubUrl || '').trim() || frontendGithubUrl || backendGithubUrl;
 
   const details = [];
   if (files.length < SUBMISSION_RULES.minScreenshots) {
@@ -481,6 +487,18 @@ const submitTask = asyncHandler(async (req, res) => {
     });
   }
 
+  if (frontendGithubUrl && !frontendGithubUrl.startsWith(SUBMISSION_RULES.githubUrlPrefix)) {
+    details.push({
+      field: 'frontendGithubUrl',
+      message: `Frontend repository URL must start with ${SUBMISSION_RULES.githubUrlPrefix}`,
+    });
+  }
+  if (backendGithubUrl && !backendGithubUrl.startsWith(SUBMISSION_RULES.githubUrlPrefix)) {
+    details.push({
+      field: 'backendGithubUrl',
+      message: `Backend repository URL must start with ${SUBMISSION_RULES.githubUrlPrefix}`,
+    });
+  }
   if (!githubUrl.startsWith(SUBMISSION_RULES.githubUrlPrefix)) {
     details.push({
       field: 'githubUrl',
@@ -530,6 +548,36 @@ const submitTask = asyncHandler(async (req, res) => {
 
   await markEnrollmentInProgress(progress, enrollment);
 
+  const enrollmentRepos = {
+    frontendGithubUrl: frontendGithubUrl || enrollment?.priceSnapshot?.frontendGithubUrl || null,
+    backendGithubUrl: backendGithubUrl || enrollment?.priceSnapshot?.backendGithubUrl || null,
+  };
+
+  if ((frontendGithubUrl || backendGithubUrl) && enrollment?.id) {
+    try {
+      const prevSnapshot =
+        enrollment.priceSnapshot && typeof enrollment.priceSnapshot === 'object'
+          ? enrollment.priceSnapshot
+          : {};
+      await prisma.enrollment.update({
+        where: { id: enrollment.id },
+        data: {
+          priceSnapshot: {
+            ...prevSnapshot,
+            ...(enrollmentRepos.frontendGithubUrl
+              ? { frontendGithubUrl: enrollmentRepos.frontendGithubUrl }
+              : {}),
+            ...(enrollmentRepos.backendGithubUrl
+              ? { backendGithubUrl: enrollmentRepos.backendGithubUrl }
+              : {}),
+          },
+        },
+      });
+    } catch (err) {
+      logger.warn(`[Tasks] Failed to sync repo URLs to enrollment ${enrollment.id}: ${err.message}`);
+    }
+  }
+
   // Notify assigned trainer, or alert admins if no trainer is currently assigned
   const assignedTrainer = await findActiveTrainerForProgress(progress, enrollment);
   const taskTitle = progress.task?.title || 'Task';
@@ -572,7 +620,7 @@ const submitTask = asyncHandler(async (req, res) => {
   }
 
   created(res, {
-    ...submissionDto(submission),
+    ...submissionDto(submission, enrollmentRepos),
     autoApproved: false,
     assignedTrainer: assignedTrainer ? { _id: assignedTrainer.id, name: assignedTrainer.name } : null,
   });
@@ -585,7 +633,11 @@ const listTaskSubmissions = asyncHandler(async (req, res) => {
   const { id } = req.params;
   const { page, limit, skip } = parsePagination(req.query, 50);
 
-  const { progress } = await loadUnlockedProgress(req.user, id);
+  const { progress, enrollment } = await loadUnlockedProgress(req.user, id);
+  const enrollmentRepos = {
+    frontendGithubUrl: enrollment?.priceSnapshot?.frontendGithubUrl || null,
+    backendGithubUrl: enrollment?.priceSnapshot?.backendGithubUrl || null,
+  };
 
   const [total, items] = await Promise.all([
     prisma.taskSubmission.count({ where: { taskProgressId: progress.id } }),
@@ -605,7 +657,15 @@ const listTaskSubmissions = asyncHandler(async (req, res) => {
     }),
   ]);
 
-  ok(res, paginatedResponse(items.map(submissionDto), total, page, limit));
+  ok(
+    res,
+    paginatedResponse(
+      items.map((item) => submissionDto(item, enrollmentRepos)),
+      total,
+      page,
+      limit,
+    ),
+  );
 });
 
 module.exports = {

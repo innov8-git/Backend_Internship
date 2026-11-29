@@ -14,6 +14,7 @@ router.post('/enrollments/quote', authenticate, authorize(ROLES.STUDENT), enroll
 router.get('/enrollments', authenticate, authorize(ROLES.STUDENT), enrollmentController.listMyEnrollments);
 router.post('/enrollments', authenticate, authorize(ROLES.STUDENT), enrollmentController.createEnrollment);
 router.get('/enrollments/:id', authenticate, enrollmentController.getEnrollmentById);
+router.patch('/enrollments/:id/repositories', authenticate, authorize(ROLES.STUDENT), enrollmentController.updateEnrollmentRepositories);
 
 // Payments (mock completion & legacy webhooks, orders are handled by paymentRoutes)
 router.post('/payments/mock/complete', authenticate, enrollmentController.completeMockPayment);

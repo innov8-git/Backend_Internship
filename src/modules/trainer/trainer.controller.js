@@ -880,6 +880,8 @@ const getTrainerSubmissionById = asyncHandler(async (req, res) => {
     attemptNumber: submission.attemptNumber,
     description: submission.description,
     githubUrl: submission.githubUrl,
+    frontendGithubUrl: enrollment?.priceSnapshot?.frontendGithubUrl || null,
+    backendGithubUrl: enrollment?.priceSnapshot?.backendGithubUrl || null,
     screenshots: parseJsonArray(submission.screenshots),
     reviewStatus: submission.reviewStatus,
     submittedAt: submission.submittedAt,

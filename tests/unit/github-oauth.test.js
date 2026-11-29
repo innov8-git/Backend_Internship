@@ -18,6 +18,14 @@ jest.mock('../../src/libs/cache', () => ({ getRedisClient: () => null }));
 jest.mock('axios', () => ({
   post: jest.fn(),
   get: jest.fn(),
+  create: jest.fn(() => ({
+    post: jest.fn(),
+    get: jest.fn(),
+    interceptors: {
+      request: { use: jest.fn() },
+      response: { use: jest.fn() },
+    },
+  })),
 }));
 
 const axios = require('axios');
