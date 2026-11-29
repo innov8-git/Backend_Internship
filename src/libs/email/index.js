@@ -6,6 +6,7 @@ const { getOtpEmailTemplate } = require('./templates/otp.template');
 const { getWelcomeTrainerEmailTemplate } = require('./templates/welcome-trainer.template');
 const { getPaymentSuccessEmailTemplate } = require('./templates/payment-success.template');
 const { getPaymentFailedEmailTemplate } = require('./templates/payment-failed.template');
+const { getWelcomeTpoEmailTemplate } = require('./templates/welcome-tpo.template');
 
 let transporter = null;
 
@@ -222,6 +223,27 @@ async function sendPaymentSuccessEmail(arg1, arg2, arg3, arg4, arg5, arg6) {
   });
 }
 
+async function sendTpoWelcomeEmail({ to, name, college, referralCode, email, password, loginUrl }) {
+  const resolvedLoginUrl = loginUrl || `${config.clientUrl || 'http://localhost:5173'}/login`;
+  const { subject, html } = getWelcomeTpoEmailTemplate({
+    name,
+    college,
+    referralCode,
+    email,
+    password,
+    loginUrl: resolvedLoginUrl,
+  });
+
+  return sendEmail({
+    to,
+    subject,
+    html,
+    template: 'welcome-tpo',
+    link: resolvedLoginUrl,
+    payload: { name, email, referralCode },
+  });
+}
+
 /**
  * Send a payment failed / decline guidance email.
  * Supports both named object arguments: { to, name, orderId, amount, reason, retryUrl }
@@ -371,6 +393,7 @@ module.exports = {
   sendVerificationEmail,
   sendPasswordResetEmail,
   sendTrainerWelcomeEmail,
+  sendTpoWelcomeEmail,
   sendPaymentSuccessEmail,
   sendPaymentFailedEmail,
   sendCertificateIssuedEmail,

@@ -22,8 +22,11 @@ const {
 const { sendPaymentSuccessEmail } = require('../../libs/email');
 const { computeTeamReadiness } = require('../teams/teams.controller');
 const { notifyAdmins } = require('../notifications/services/notifications.service');
+const { syncProjectTasksToEnrollment } = require('../admin/services/project-task-sync.service');
 const { normalizeReferralCode } = require('../admin/services/tpo-code.util');
+const { recordTpoEarningForPayment } = require('../tpo/services/tpo-earnings.service');
 const { InternshipsService } = require('../internships/services/internships.service');
+const { InternshipsModel } = require('../internships/internships.model');
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
 const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
@@ -201,6 +204,22 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
   if (!enrollment) return null;
 
   const mentor = buildMentorDto(enrollment);
+  const formattedPlan = planRef(plan);
+  const snapshotDesignation =
+    enrollment.priceSnapshot?.designationName || enrollment.priceSnapshot?.roleName;
+  if (snapshotDesignation && formattedPlan) {
+    if (!formattedPlan.designation) {
+      formattedPlan.designation = { _id: null, name: snapshotDesignation, slug: '' };
+    } else if (
+      formattedPlan.designation.name &&
+      formattedPlan.designation.name.toLowerCase() !== snapshotDesignation.toLowerCase()
+    ) {
+      formattedPlan.designation = {
+        ...formattedPlan.designation,
+        name: snapshotDesignation,
+      };
+    }
+  }
 
   return {
     _id: enrollment.id,
@@ -208,7 +227,7 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     teamId: enrollment.teamId || null,
     team: team ? { _id: team.id, name: team.name } : null,
     planId: enrollment.planId,
-    plan: planRef(plan),
+    plan: formattedPlan,
     quoteId: enrollment.quoteId || null,
     mentor,
     assignedTrainer: mentor,
@@ -654,6 +673,39 @@ const createPaymentOrder = asyncHandler(async (req, res) => {
   created(res, result);
 });
 
+/**
+ * Safe, non-blocking notification to all active admins when a student enrollment becomes active.
+ */
+async function notifyAdminsNewEnrollment({
+  enrollmentId,
+  studentId,
+  studentName,
+  studentEmail,
+  domainName,
+  projectTitle,
+}) {
+  try {
+    const label = studentName || studentEmail || 'A new student';
+    const scope = [domainName, projectTitle].filter(Boolean).join(' — ');
+    await notifyAdmins({
+      type: 'NEW_STUDENT_ENROLLED',
+      title: 'New Student Enrolled — Assign Trainer',
+      message: scope
+        ? `${label} enrolled in ${scope}. Please assign a trainer.`
+        : `${label} enrolled in an internship. Please assign a trainer.`,
+      link: '/admin/users',
+      metadata: {
+        enrollmentId,
+        studentId,
+        domainName: domainName || null,
+        projectTitle: projectTitle || null,
+      },
+    });
+  } catch (err) {
+    logger.warn(`[Enrollment] Admin notification failed for enrollment ${enrollmentId}: ${err.message}`);
+  }
+}
+
 const completeMockPayment = asyncHandler(async (req, res) => {
   const { orderId, outcome } = req.body;
   const normalizedOutcome = String(outcome || '').trim().toLowerCase();
@@ -735,6 +787,18 @@ const completeMockPayment = asyncHandler(async (req, res) => {
 
   await activateEnrollmentEngine(payment.enrollmentId);
 
+  try {
+    await recordTpoEarningForPayment(prisma, {
+      enrollmentId: payment.enrollmentId,
+      paymentId: payment.id,
+      studentId: payment.userId,
+      paymentAmountPaise: payment.amount,
+      currency: payment.currency || 'INR',
+    });
+  } catch (err) {
+    logger.warn(`[TPO] Failed to record earning for payment ${payment.id}: ${err.message}`);
+  }
+
   ok(res, { status: PAYMENT_STATUS.SUCCESS });
 });
 
@@ -754,6 +818,7 @@ const prepareModalCheckoutData = async (body, authUser) => {
     referralCode,
     internshipId,
     companyName,
+    designationName,
   } = body;
 
   if (!email || !String(email).trim()) {
@@ -825,7 +890,7 @@ const prepareModalCheckoutData = async (body, authUser) => {
     if (cleanName && (!user.name || user.name === user.email)) updateData.name = cleanName;
     if (phone && !user.phone) updateData.phone = String(phone).trim();
     if (college && !user.college) updateData.college = String(college).trim();
-    if (referredTpo) {
+    if (referredTpo && !user.referredByTpoId) {
       updateData.referredByTpoId = referredTpo.id;
       updateData.referralCodeUsed = referredTpo.referralCode;
     }
@@ -860,14 +925,83 @@ const prepareModalCheckoutData = async (body, authUser) => {
     durMonths = matched ? parseInt(matched[0], 10) : 3;
   }
 
-  // 4. Resolve Plan
+  // 4. Resolve Designation name from partner position or request body
+  let resolvedDesignationName = designationName || null;
+  if (!resolvedDesignationName && internshipId) {
+    const pos = InternshipsModel.findPositionById(internshipId);
+    if (pos?.role?.designation) {
+      resolvedDesignationName = pos.role.designation;
+    }
+  }
+
+  // 5. Resolve Plan — filter by designation + domain + duration
   let plan = null;
-  if (domain) {
+  let designation = null;
+  let cleanDesigName = null;
+
+  if (resolvedDesignationName) {
+    // Strip track suffix like " – Web Development" to match DB designation name
+    cleanDesigName = String(resolvedDesignationName)
+      .replace(/\s*[–-]\s*(Web|App)\s*Development\s*$/i, '')
+      .trim();
+
+    designation = await prisma.designation.findFirst({
+      where: {
+        OR: [
+          { name: { equals: cleanDesigName, mode: 'insensitive' } },
+          { name: { equals: String(resolvedDesignationName).trim(), mode: 'insensitive' } },
+          { slug: { equals: cleanDesigName.toLowerCase().replace(/\s+/g, '-'), mode: 'insensitive' } },
+        ],
+      },
+    });
+
+    if (!designation && cleanDesigName) {
+      const desigSlug = cleanDesigName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '');
+      designation = await prisma.designation.create({
+        data: {
+          name: cleanDesigName,
+          slug: desigSlug || `role-${Date.now()}`,
+          description: `${cleanDesigName} Role`,
+          status: 'PUBLISHED',
+        },
+      });
+    }
+  }
+
+  if (designation && domain) {
     plan = await prisma.internshipPlan.findFirst({
       where: {
+        designationId: designation.id,
         domainId: domain.id,
         durationMonths: durMonths,
       },
+    });
+    if (!plan) {
+      // No plan exists for this designation + domain + duration — create one
+      // so the student gets the correct designation on their dashboard
+      const refPlan = await prisma.internshipPlan.findFirst({
+        where: { domainId: domain.id, durationMonths: durMonths },
+      });
+      plan = await prisma.internshipPlan.create({
+        data: {
+          designationId: designation.id,
+          domainId: domain.id,
+          durationMonths: durMonths,
+          basePrice: refPlan?.basePrice ?? (rawAmount ? Number(rawAmount) : 169900),
+          currency: refPlan?.currency ?? 'INR',
+          status: 'PUBLISHED',
+        },
+      });
+    }
+  }
+
+  // Fallback: no designation was resolved — pick any plan matching domain + duration (legacy behavior)
+  if (!plan && !designation && domain) {
+    plan = await prisma.internshipPlan.findFirst({
+      where: { domainId: domain.id, durationMonths: durMonths },
     });
     if (!plan) {
       plan = await prisma.internshipPlan.findFirst({
@@ -875,12 +1009,14 @@ const prepareModalCheckoutData = async (body, authUser) => {
       });
     }
   }
-  if (!plan) {
+  if (!plan && !designation) {
     plan = await prisma.internshipPlan.findFirst();
   }
 
   if (!plan && domain) {
-    let designation = await prisma.designation.findFirst();
+    if (!designation) {
+      designation = await prisma.designation.findFirst();
+    }
     if (!designation) {
       designation = await prisma.designation.create({
         data: {
@@ -903,7 +1039,7 @@ const prepareModalCheckoutData = async (body, authUser) => {
     });
   }
 
-  // 5. Resolve Project
+  // 6. Resolve Project
   let project = null;
   if (projectId) {
     project = await prisma.project.findFirst({
@@ -929,7 +1065,7 @@ const prepareModalCheckoutData = async (body, authUser) => {
     });
   }
 
-  // 6. Resolve Amount (paise) from partner internship pricing if available, fallback to rawAmount / default
+  // 7. Resolve Amount (paise) from partner internship pricing if available, fallback to rawAmount / default
   const resolvedQuote =
     internshipId || companyName
       ? InternshipsService.getQuote({
@@ -961,6 +1097,9 @@ const prepareModalCheckoutData = async (body, authUser) => {
     amount,
     normalizedTrack,
     referredTpo,
+    designationName: cleanDesigName || resolvedDesignationName || designation?.name || null,
+    companyName: companyName || null,
+    internshipId: internshipId || null,
   };
 };
 
@@ -1035,6 +1174,9 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
     amount,
     normalizedTrack,
     referredTpo,
+    designationName: resolvedDesignation,
+    companyName: resolvedCompanyName,
+    internshipId: resolvedInternshipId,
   } = await prepareModalCheckoutData(req.body, req.user);
 
   // 7. Create Enrollment
@@ -1053,12 +1195,15 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
         currency: 'INR',
         discount: 0,
         payableAmount: amount,
+        designationName: resolvedDesignation || null,
+        companyName: resolvedCompanyName || null,
+        internshipId: resolvedInternshipId || null,
         ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
       },
     },
   });
 
-  // 8. Create Payment
+  // 9. Create Payment
   const orderId = `DEMO-TXN-${Math.floor(10000000 + Math.random() * 90000000)}`;
   const payment = await prisma.payment.create({
     data: {
@@ -1080,6 +1225,41 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
     },
   });
 
+  // 9. Idempotently credit TPO earning ledger if referred (never exposed to student response)
+  try {
+    await recordTpoEarningForPayment(prisma, {
+      enrollmentId: enrollment.id,
+      paymentId: payment.id,
+      studentId: user.id,
+      paymentAmountPaise: payment.amount,
+      currency: payment.currency || 'INR',
+      explicitTpoId: referredTpo?.id || user.referredByTpoId || null,
+      explicitReferralCode: referredTpo?.referralCode || user.referralCodeUsed || null,
+    });
+  } catch (err) {
+    logger.warn(`[TPO] Failed to record earning for demo payment ${payment.id}: ${err.message}`);
+  }
+
+  // 10. Sync assigned project tasks & notify admins
+  if (project) {
+    try {
+      await syncProjectTasksToEnrollment(enrollment.id, project, {
+        actorId: user.id,
+        track: enrollment.track,
+      });
+    } catch (err) {
+      logger.warn(`[DemoCheckout] Failed to sync tasks for enrollment ${enrollment.id}: ${err.message}`);
+    }
+  }
+
+  await notifyAdminsNewEnrollment({
+    enrollmentId: enrollment.id,
+    studentId: user.id,
+    studentName: user.name,
+    studentEmail: user.email,
+    domainName: domain?.name,
+    projectTitle: project?.title,
+  });
   created(res, {
     success: true,
     enrollmentId: enrollment.id,
