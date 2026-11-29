@@ -4,6 +4,8 @@ const logger = require('../logger');
 const { prisma } = require('../../database');
 const { getOtpEmailTemplate } = require('./templates/otp.template');
 const { getWelcomeTrainerEmailTemplate } = require('./templates/welcome-trainer.template');
+const { getPaymentSuccessEmailTemplate } = require('./templates/payment-success.template');
+const { getPaymentFailedEmailTemplate } = require('./templates/payment-failed.template');
 const { getWelcomeTpoEmailTemplate } = require('./templates/welcome-tpo.template');
 
 let transporter = null;
@@ -170,6 +172,57 @@ async function sendTrainerWelcomeEmail({ to, name, email, password, loginUrl }) 
   });
 }
 
+/**
+ * Send a payment confirmation email.
+ * Supports both named object arguments: { to, name, orderId, amount, planName, durationMonths, dashboardUrl }
+ * and positional arguments: (to, name, orderId, amount, planName, durationMonths)
+ */
+async function sendPaymentSuccessEmail(arg1, arg2, arg3, arg4, arg5, arg6) {
+  let to;
+  let name = 'Student';
+  let orderId;
+  let amount;
+  let planName = 'Internship Plan';
+  let durationMonths;
+  let dashboardUrl;
+
+  if (typeof arg1 === 'object' && arg1 !== null) {
+    to = arg1.to;
+    name = arg1.name || name;
+    orderId = arg1.orderId;
+    amount = arg1.amount;
+    planName = arg1.planName || planName;
+    durationMonths = arg1.durationMonths;
+    dashboardUrl = arg1.dashboardUrl;
+  } else {
+    to = arg1;
+    name = arg2 || name;
+    orderId = arg3;
+    amount = arg4;
+    planName = arg5 || planName;
+    durationMonths = arg6;
+  }
+
+  const resolvedDashboardUrl = dashboardUrl || `${config.clientUrl || 'http://localhost:5173'}/dashboard`;
+  const { subject, html } = getPaymentSuccessEmailTemplate({
+    name,
+    orderId,
+    amount,
+    planName,
+    durationMonths,
+    dashboardUrl: resolvedDashboardUrl,
+  });
+
+  return sendEmail({
+    to,
+    subject,
+    html,
+    template: 'payment-success',
+    link: resolvedDashboardUrl,
+    payload: { orderId, amount, planName },
+  });
+}
+
 async function sendTpoWelcomeEmail({ to, name, college, referralCode, email, password, loginUrl }) {
   const resolvedLoginUrl = loginUrl || `${config.clientUrl || 'http://localhost:5173'}/login`;
   const { subject, html } = getWelcomeTpoEmailTemplate({
@@ -191,21 +244,51 @@ async function sendTpoWelcomeEmail({ to, name, college, referralCode, email, pas
   });
 }
 
-async function sendPaymentSuccessEmail(to, name, enrollmentId, amountFormatted) {
-  const dashboardUrl = `${config.clientUrl || 'http://localhost:5173'}/dashboard`;
-  const html = `
-    <h2>Payment Confirmed — Welcome, ${name || 'Student'}!</h2>
-    <p>Your payment of <strong>₹${amountFormatted}</strong> has been confirmed and your internship enrollment is now active.</p>
-    <p>An administrator will allocate your domain capstone project and assigned mentor shortly.</p>
-    <p><a href="${dashboardUrl}" style="display:inline-block;padding:12px 24px;background:#4F46E5;color:white;text-decoration:none;border-radius:8px;">Open Dashboard</a></p>
-  `;
+/**
+ * Send a payment failed / decline guidance email.
+ * Supports both named object arguments: { to, name, orderId, amount, reason, retryUrl }
+ * and positional arguments: (to, name, orderId, amount, reason, retryUrl)
+ */
+async function sendPaymentFailedEmail(arg1, arg2, arg3, arg4, arg5, arg6) {
+  let to;
+  let name = 'Student';
+  let orderId;
+  let amount;
+  let reason = 'The transaction was declined by the card issuer or issuing bank.';
+  let retryUrl;
+
+  if (typeof arg1 === 'object' && arg1 !== null) {
+    to = arg1.to;
+    name = arg1.name || name;
+    orderId = arg1.orderId;
+    amount = arg1.amount;
+    reason = arg1.reason || reason;
+    retryUrl = arg1.retryUrl;
+  } else {
+    to = arg1;
+    name = arg2 || name;
+    orderId = arg3;
+    amount = arg4;
+    reason = arg5 || reason;
+    retryUrl = arg6;
+  }
+
+  const resolvedRetryUrl = retryUrl || `${config.clientUrl || 'http://localhost:5173'}/payment`;
+  const { subject, html } = getPaymentFailedEmailTemplate({
+    name,
+    orderId,
+    amount,
+    reason,
+    retryUrl: resolvedRetryUrl,
+  });
+
   return sendEmail({
     to,
-    subject: 'Payment confirmed — Internship Portal',
+    subject,
     html,
-    template: 'payment-success',
-    link: dashboardUrl,
-    payload: { enrollmentId, amountFormatted },
+    template: 'payment-failed',
+    link: resolvedRetryUrl,
+    payload: { orderId, amount, reason },
   });
 }
 
@@ -312,6 +395,7 @@ module.exports = {
   sendTrainerWelcomeEmail,
   sendTpoWelcomeEmail,
   sendPaymentSuccessEmail,
+  sendPaymentFailedEmail,
   sendCertificateIssuedEmail,
   sendTeamInviteEmail,
   sendProjectAssignedEmail,

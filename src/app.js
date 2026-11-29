@@ -29,6 +29,7 @@ const trainerApplicationsRoutes = require('./modules/trainer-applications/traine
 const adminRoutes = require('./modules/admin/admin.routes');
 const tpoRoutes = require('./modules/tpo/tpo.routes');
 const scheduleRoutes = require('./modules/schedule/schedule.routes');
+const paymentRoutes = require('./modules/payments/payments.routes');
 const internshipRoutes = require('./modules/internships/internships.routes');
 const notificationRoutes = require('./modules/notifications/notifications.routes');
 
@@ -107,6 +108,7 @@ app.use(`${api}/tpo`, tpoRoutes);
 app.use(`${api}/internships`, internshipRoutes);
 app.use(`${api}/notifications`, notificationRoutes);
 app.use(api, scheduleRoutes);
+app.use(`${api}/payments`, paymentRoutes);
 
 // ─── 404 catch-all ───────────────────────────────────────────────────────────
 app.use(notFoundHandler);

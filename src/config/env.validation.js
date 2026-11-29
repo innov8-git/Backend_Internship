@@ -74,10 +74,20 @@ const envSchema = Joi.object({
 
   // Client URL
   CLIENT_URL: Joi.string().default('http://localhost:5173'),
+
+  // HDFC SmartGateway (Juspay)
+  HDFC_BASE_URL: Joi.string().uri().default('https://smartgateway.hdfcuat.bank.in'),
+  HDFC_CLIENT_ID: Joi.string().allow('').default(''),
+  HDFC_API_KEY: Joi.string().allow('').default(''),
+  HDFC_RESPONSE_KEY: Joi.string().allow('').default(''),
+  HDFC_WEBHOOK_USER: Joi.string().allow('').default(''),
+  HDFC_WEBHOOK_PASS: Joi.string().allow('').default(''),
+  PAYMENT_EXPIRY_HOURS: Joi.number().min(1).default(24),
+  API_BASE_URL: Joi.string().uri().default('http://localhost:5000'),
 }).unknown(true); // allow other env vars
 
-function validateEnv() {
-  const { error, value } = envSchema.validate(process.env, {
+function validateEnv(envSource = process.env) {
+  const { error, value } = envSchema.validate(envSource, {
     abortEarly: false,
     stripUnknown: false,
   });
@@ -88,4 +98,4 @@ function validateEnv() {
   return value;
 }
 
-module.exports = { validateEnv };
+module.exports = { validateEnv, envSchema };

@@ -100,6 +100,8 @@ router.get('/revenue', adminController.getAdminRevenue);
 // ─── Payments ────────────────────────────────────────────────────────────────
 router.get('/payments', adminController.listAdminPayments);
 router.get('/payments/:id', adminController.getAdminPaymentById);
+router.post('/payments/:id/sync', adminController.syncAdminPayment);
+router.post('/payments/:id/refund', adminController.refundAdminPayment);
 
 // ─── Certificates ────────────────────────────────────────────────────────────
 router.get('/certificates', adminController.listAdminCertificates);
