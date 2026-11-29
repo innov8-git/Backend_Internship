@@ -392,6 +392,18 @@ class PaymentService {
     }
 
     // 4. Server-to-Server Direct Verification with HDFC SmartGateway
+    const returnStatus = String(data.status || data.order_status || data.status_id || '').toUpperCase();
+    const isExplicitUserExit =
+      returnStatus === 'USER_DROPPED' ||
+      returnStatus === 'CANCELLED' ||
+      returnStatus === 'CANCEL' ||
+      returnStatus === 'EXPIRED' ||
+      returnStatus === 'FAILED' ||
+      returnStatus === '21'; // Juspay status_id 21 is USER_DROPPED
+
+    const sessionAgeMs = payment.createdAt ? Date.now() - new Date(payment.createdAt).getTime() : 0;
+    const isSessionExpired = sessionAgeMs >= (15 * 60 * 1000); // 15 minutes HDFC bank session timeout
+
     let hdfcOrder;
     try {
       logger.info(
@@ -402,6 +414,19 @@ class PaymentService {
       logger.error(
         `[PaymentService] Bank order query failed for ${payment.orderId}: ${err.message}`
       );
+      if (isSessionExpired || isExplicitUserExit) {
+        const failureReason = isSessionExpired ? 'Payment session expired' : 'Payment cancelled by user';
+        await this.paymentState.transition(payment.id, PAYMENT_STATUS.FAILED, {
+          failureReason,
+        }).catch(() => {});
+        return {
+          success: false,
+          status: PAYMENT_STATUS.FAILED,
+          orderId: payment.orderId,
+          enrollmentId: payment.enrollmentId,
+          redirectUrl: `${clientUrl}/payment/status?enrollmentId=${payment.enrollmentId}&orderId=${payment.orderId}&failed=true&reason=${encodeURIComponent(failureReason)}`,
+        };
+      }
       return {
         success: false,
         status: PAYMENT_STATUS.PENDING,
@@ -457,13 +482,31 @@ class PaymentService {
       };
     }
 
-    // 6. Terminal Failure Path
-    if (TERMINAL_FAILURES.includes(bankStatus)) {
-      const failureReason =
-        hdfcOrder.bank_error_message ||
-        hdfcOrder.error_message ||
-        hdfcOrder.message ||
-        bankStatus;
+    // 6. Terminal Failure / Abandoned Path
+    // If bank status is terminal failure, user closed/cancelled, session expired,
+    // or user returned to the site while bank order is still NEW (abandoned before paying)
+    const isAbandoned = bankStatus === HDFC_ORDER_STATUS.NEW;
+    const isFailure =
+      TERMINAL_FAILURES.includes(bankStatus) ||
+      isExplicitUserExit ||
+      isSessionExpired ||
+      isAbandoned;
+
+    if (isFailure) {
+      let failureReason =
+        hdfcOrder?.bank_error_message ||
+        hdfcOrder?.error_message ||
+        hdfcOrder?.message;
+
+      if (!failureReason) {
+        if (isSessionExpired) {
+          failureReason = 'Payment session expired';
+        } else if (isExplicitUserExit || bankStatus === 'USER_DROPPED' || bankStatus === 'CANCELLED' || isAbandoned) {
+          failureReason = 'Payment cancelled by user';
+        } else {
+          failureReason = bankStatus;
+        }
+      }
 
       await this.paymentState.transition(payment.id, PAYMENT_STATUS.FAILED, {
         failureReason,
