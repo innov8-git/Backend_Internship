@@ -1104,6 +1104,33 @@ const prepareModalCheckoutData = async (body, authUser) => {
 };
 
 const initiateHdfcCheckout = asyncHandler(async (req, res) => {
+  const { enrollmentId } = req.body;
+  if (enrollmentId) {
+    const existingEnrollment = await prisma.enrollment.findFirst({
+      where: {
+        id: enrollmentId,
+        userId: req.user.id,
+      },
+      include: {
+        plan: { include: { designation: true, domain: true } },
+        project: true,
+      },
+    });
+
+    if (existingEnrollment) {
+      const orderResult = await paymentService.createOrder({
+        enrollmentId: existingEnrollment.id,
+        user: req.user,
+        preferredProvider: 'hdfc',
+      });
+
+      return created(res, {
+        ...orderResult,
+        enrollmentId: existingEnrollment.id,
+      });
+    }
+  }
+
   const {
     user,
     plan,
