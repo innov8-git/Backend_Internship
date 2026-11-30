@@ -264,7 +264,7 @@ const listEnrollmentTasks = asyncHandler(async (req, res) => {
   const enrollment = await prisma.enrollment.findUnique({
     where: { id },
     include: {
-      project: true,
+      project: { select: { id: true } },
       team: { include: { members: true } },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
     },
@@ -302,17 +302,22 @@ const listEnrollmentTasks = asyncHandler(async (req, res) => {
   });
 
   // Backfill tasks automatically if an active enrollment already has a project assigned but 0 TaskProgress rows
-  if (allScopeItems.length === 0 && enrollment.projectId && enrollment.project) {
+  if (allScopeItems.length === 0 && enrollment.projectId) {
     try {
-      await syncProjectTasksToEnrollment(enrollment.id, enrollment.project, {
-        actorId: req.user.id,
-        track: enrollment.track,
+      const fullProject = await prisma.project.findUnique({
+        where: { id: enrollment.projectId },
       });
-      allScopeItems = await prisma.taskProgress.findMany({
-        where,
-        include: { task: true },
-        orderBy: { task: { sequence: 'asc' } },
-      });
+      if (fullProject) {
+        await syncProjectTasksToEnrollment(enrollment.id, fullProject, {
+          actorId: req.user.id,
+          track: enrollment.track,
+        });
+        allScopeItems = await prisma.taskProgress.findMany({
+          where,
+          include: { task: true },
+          orderBy: { task: { sequence: 'asc' } },
+        });
+      }
     } catch (err) {
       logger.warn(`[Tasks] Lazy task sync failed for enrollment ${enrollment.id}: ${err.message}`);
     }

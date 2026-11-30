@@ -982,7 +982,7 @@ const getAdminEnrollmentById = asyncHandler(async (req, res) => {
         },
       },
       plan: { include: { designation: true, domain: true } },
-      project: true,
+      project: { select: { id: true, title: true, slug: true } },
       payments: {
         include: { events: { orderBy: { processedAt: 'asc' } } },
         orderBy: { createdAt: 'desc' },
@@ -2656,7 +2656,7 @@ const listAdminSubmissions = asyncHandler(async (req, res) => {
                   },
                 },
                 plan: { include: { designation: true, domain: true } },
-                project: true,
+                project: { select: { id: true, title: true } },
                 trainerAssignments: {
                   where: { active: true },
                   include: { trainer: { select: { id: true, name: true, email: true } } },
