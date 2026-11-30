@@ -7,6 +7,7 @@ const { getWelcomeTrainerEmailTemplate } = require('./templates/welcome-trainer.
 const { getPaymentSuccessEmailTemplate } = require('./templates/payment-success.template');
 const { getPaymentFailedEmailTemplate } = require('./templates/payment-failed.template');
 const { getWelcomeTpoEmailTemplate } = require('./templates/welcome-tpo.template');
+const { getOfferLetterEmailTemplate } = require('./templates/offer-letter.template');
 
 let transporter = null;
 
@@ -387,6 +388,38 @@ async function sendTaskReviewedEmail({ to, studentName, taskTitle, decision, fee
   });
 }
 
+/**
+ * Send an offer letter email to a student.
+ * @param {object} options
+ * @param {string} options.to - Student email
+ * @param {string} options.studentName
+ * @param {string} [options.designationName]
+ * @param {string} [options.department]
+ * @param {string} [options.joiningDate]
+ * @param {string} [options.duration]
+ * @param {string} [options.companyName]
+ * @param {string} [options.projectTitle]
+ */
+async function sendOfferLetterEmail({ to, studentName, designationName, department, joiningDate, duration, companyName, projectTitle }) {
+  const { subject, html } = getOfferLetterEmailTemplate({
+    studentName,
+    designationName,
+    department,
+    joiningDate,
+    duration,
+    companyName,
+    projectTitle,
+  });
+
+  return sendEmail({
+    to,
+    subject,
+    html,
+    template: 'offer-letter',
+    payload: { studentName, designationName, department, joiningDate, duration, companyName, projectTitle },
+  });
+}
+
 module.exports = {
   sendEmail,
   sendOtpEmail,
@@ -401,5 +434,6 @@ module.exports = {
   sendProjectAssignedEmail,
   sendTaskSubmittedEmail,
   sendTaskReviewedEmail,
+  sendOfferLetterEmail,
   getTransporter,
 };

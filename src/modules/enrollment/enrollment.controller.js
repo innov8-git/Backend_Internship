@@ -216,7 +216,7 @@ function termsAcceptanceDto(acceptance) {
   };
 }
 
-function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, certificate) {
+function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, certificate, offerLetter) {
   if (!enrollment) return null;
 
   const mentor = buildMentorDto(enrollment);
@@ -275,6 +275,14 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     projectId: enrollment.projectId || null,
     project: enrollment.project ? projectSummaryDto(enrollment.project) : null,
     projectAssignedAt: enrollment.projectAssignedAt || null,
+    offerLetter: offerLetter
+      ? {
+          id: offerLetter.id,
+          status: offerLetter.status,
+          emailStatus: offerLetter.emailStatus,
+          sentAt: offerLetter.sentAt,
+        }
+      : null,
     createdAt: enrollment.createdAt,
     activatedAt: enrollment.activatedAt || null,
     completedAt: enrollment.completedAt || null,
@@ -582,6 +590,7 @@ const listMyEnrollments = asyncHandler(async (req, res) => {
       },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       certificate: true,
+      offerLetter: true,
       taskProgress: true,
       trainerAssignments: {
         where: { active: true },
@@ -618,7 +627,7 @@ const listMyEnrollments = asyncHandler(async (req, res) => {
       approved: scopeProgress.filter((p) => p.status === TASK_STATUS.APPROVED).length,
       total: scopeProgress.length,
     };
-    return enrollmentDto(e, latestPayment, e.team, e.plan, progressCount, e.certificate);
+    return enrollmentDto(e, latestPayment, e.team, e.plan, progressCount, e.certificate, e.offerLetter);
   });
 
   ok(res, paginatedResponse(items, total, page, limit));
@@ -647,6 +656,7 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
       },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       certificate: true,
+      offerLetter: true,
       taskProgress: true,
       trainerAssignments: {
         where: { active: true },
@@ -676,7 +686,7 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
     total: scopeProgress.length,
   };
 
-  ok(res, enrollmentDto(enrollment, latestPayment, enrollment.team, enrollment.plan, progressCount, enrollment.certificate));
+  ok(res, enrollmentDto(enrollment, latestPayment, enrollment.team, enrollment.plan, progressCount, enrollment.certificate, enrollment.offerLetter));
 });
 
 // ─── Payment Handlers ────────────────────────────────────────────────────────
@@ -1312,6 +1322,20 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
     domainName: domain?.name,
     projectTitle: project?.title,
   });
+
+  // Auto-create offer letter record with PENDING status
+  try {
+    await prisma.offerLetter.create({
+      data: {
+        enrollmentId: enrollment.id,
+        userId: user.id,
+        status: 'PENDING',
+      },
+    });
+  } catch (offerErr) {
+    logger.warn(`[DemoCheckout] Failed to create offer letter for enrollment ${enrollment.id}: ${offerErr.message}`);
+  }
+
   created(res, {
     success: true,
     enrollmentId: enrollment.id,
