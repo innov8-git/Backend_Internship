@@ -19,7 +19,7 @@ function getClient() {
   if (!config.google.clientId) {
     throw ApiError.unprocessable('GOOGLE_NOT_CONFIGURED', 'Google sign-in is not configured on the server.');
   }
-  if (!client) {
+  if (!client || client._clientId !== config.google.clientId) {
     client = new OAuth2Client(
       config.google.clientId,
       config.google.clientSecret || undefined,
@@ -64,7 +64,7 @@ async function verify({ credential, code } = {}) {
     throw invalid();
   }
 
-  if (!payload?.email || payload.email_verified !== true) {
+  if (!payload?.email || (payload.email_verified !== true && payload.email_verified !== 'true')) {
     throw ApiError.unauthorized('GOOGLE_EMAIL_UNVERIFIED', 'Your Google account email is not verified.');
   }
 
