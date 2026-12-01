@@ -199,18 +199,20 @@ class EnrollmentService {
     }
 
     // Auto-create offer letter record with PENDING status
-    try {
-      await prismaClient.offerLetter.upsert({
-        where: { enrollmentId },
-        update: {},
-        create: {
-          enrollmentId,
-          userId: enrollment.userId,
-          status: 'PENDING',
-        },
-      });
-    } catch (offerErr) {
-      logger.warn(`[EnrollmentService] Failed to create offer letter for enrollment ${enrollmentId}: ${offerErr.message}`);
+    if (prismaClient?.offerLetter) {
+      try {
+        await prismaClient.offerLetter.upsert({
+          where: { enrollmentId },
+          update: {},
+          create: {
+            enrollmentId,
+            userId: enrollment.userId,
+            status: 'PENDING',
+          },
+        });
+      } catch (offerErr) {
+        logger.warn(`[EnrollmentService] Failed to create offer letter for enrollment ${enrollmentId}: ${offerErr.message}`);
+      }
     }
 
     logger.info(`[EnrollmentService] Enrollment ${enrollmentId} successfully activated.`);

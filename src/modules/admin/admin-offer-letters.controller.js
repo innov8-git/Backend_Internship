@@ -3,44 +3,54 @@
 const { prisma } = require('../../database');
 const { sendOfferLetterEmail } = require('../../libs/email');
 const logger = require('../../libs/logger');
-const { ok } = require('../../common/responses');
-const { asyncHandler } = require('../../common/middleware');
-const ApiError = require('../../common/errors/api-error');
+const {
+  ApiError,
+  asyncHandler,
+  ok,
+  parsePagination,
+  parseSort,
+  paginatedResponse,
+} = require('../../utils');
+
+const VALID_STATUSES = ['PENDING', 'SENT'];
+const SORT_FIELD_MAP = {
+  createdAt: (order) => ({ createdAt: order }),
+  sentAt: (order) => ({ sentAt: order }),
+  status: (order) => ({ status: order }),
+  enrolledDate: (order) => ({ createdAt: order }),
+};
 
 /**
  * GET /admin/offer-letters
  * List offer letters with pagination, search, and status filter.
  */
 const listOfferLetters = asyncHandler(async (req, res) => {
-  const {
-    page = 1,
-    limit = 20,
-    search = '',
-    status,
-    sort = 'createdAt',
-    order = 'desc',
-  } = req.query;
-
-  const pageNum = Math.max(1, parseInt(page, 10) || 1);
-  const take = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
-  const skip = (pageNum - 1) * take;
+  const { page, limit, skip } = parsePagination(req.query, 20);
+  const { search = '', status, sort, order: rawOrder } = req.query;
 
   const where = {};
-
-  if (status) {
-    where.status = status;
+  const normalizedStatus = status ? String(status).toUpperCase() : '';
+  if (normalizedStatus && VALID_STATUSES.includes(normalizedStatus)) {
+    where.status = normalizedStatus;
   }
 
-  if (search) {
+  const trimmedSearch = String(search || '').trim();
+  if (trimmedSearch) {
     where.OR = [
-      { user: { name: { contains: search, mode: 'insensitive' } } },
-      { user: { email: { contains: search, mode: 'insensitive' } } },
+      { user: { name: { contains: trimmedSearch, mode: 'insensitive' } } },
+      { user: { email: { contains: trimmedSearch, mode: 'insensitive' } } },
     ];
   }
 
-  const orderBy = {};
-  const validSortKeys = ['createdAt', 'sentAt', 'status'];
-  orderBy[validSortKeys.includes(sort) ? sort : 'createdAt'] = order === 'asc' ? 'asc' : 'desc';
+  let orderBy;
+  if (sort && String(sort).includes(':')) {
+    const parsed = parseSort(sort, 'createdAt:desc', Object.keys(SORT_FIELD_MAP));
+    orderBy = SORT_FIELD_MAP[parsed.field](parsed.order);
+  } else {
+    const sortKey = Object.keys(SORT_FIELD_MAP).includes(sort) ? sort : 'createdAt';
+    const order = rawOrder === 'asc' ? 'asc' : 'desc';
+    orderBy = SORT_FIELD_MAP[sortKey](order);
+  }
 
   const [items, total] = await Promise.all([
     prisma.offerLetter.findMany({
@@ -81,7 +91,7 @@ const listOfferLetters = asyncHandler(async (req, res) => {
       },
       orderBy,
       skip,
-      take,
+      take: limit,
     }),
     prisma.offerLetter.count({ where }),
   ]);
@@ -90,7 +100,10 @@ const listOfferLetters = asyncHandler(async (req, res) => {
   const mapped = items.map((ol) => {
     const snap = ol.enrollment?.priceSnapshot || {};
     const plan = ol.enrollment?.plan;
+    const rawDesignation = plan?.designation;
+    const designationName = snap.designationName || rawDesignation?.name || 'Unknown';
     return {
+      _id: ol.id,
       id: ol.id,
       enrollmentId: ol.enrollmentId,
       status: ol.status,
@@ -98,9 +111,9 @@ const listOfferLetters = asyncHandler(async (req, res) => {
       sentAt: ol.sentAt,
       createdAt: ol.createdAt,
       notes: ol.notes,
-      student: ol.user,
-      designation: plan?.designation || { name: snap.designationName || 'Unknown' },
-      domain: plan?.domain || null,
+      student: ol.user ? { _id: ol.user.id, ...ol.user } : null,
+      designation: rawDesignation ? { _id: rawDesignation.id, name: designationName } : { name: designationName },
+      domain: plan?.domain ? { _id: plan.domain.id, ...plan.domain } : null,
       durationMonths: plan?.durationMonths || null,
       companyName: snap.companyName || 'Alfre',
       projectTitle: ol.enrollment?.project?.title || null,
@@ -109,13 +122,7 @@ const listOfferLetters = asyncHandler(async (req, res) => {
     };
   });
 
-  ok(res, {
-    items: mapped,
-    total,
-    page: pageNum,
-    limit: take,
-    totalPages: Math.ceil(total / take),
-  });
+  ok(res, paginatedResponse(mapped, total, page, limit));
 });
 
 /**
@@ -157,7 +164,7 @@ const sendOfferLetter = asyncHandler(async (req, res) => {
   const snap = enrollment?.priceSnapshot || {};
 
   // Build template data
-  const designationName = plan?.designation?.name || snap.designationName || 'Software Intern';
+  const designationName = snap.designationName || plan?.designation?.name || 'Software Intern';
   const domainName = plan?.domain?.name || 'Development';
   const durationMonths = plan?.durationMonths;
   const duration = durationMonths ? `${durationMonths} Month${durationMonths > 1 ? 's' : ''}` : '3 Months';

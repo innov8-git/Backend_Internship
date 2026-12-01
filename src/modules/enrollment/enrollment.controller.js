@@ -1131,8 +1131,31 @@ const prepareModalCheckoutData = async (body, authUser) => {
   };
 };
 
+async function ensureTermsAcceptedForEnrollment(db, userId, enrollmentId, latestTerms) {
+  if (!latestTerms) return;
+  const existing = await db.termsAcceptance.findFirst({
+    where: {
+      enrollmentId,
+      termsVersion: latestTerms.version,
+    },
+  });
+  if (!existing) {
+    await db.termsAcceptance.create({
+      data: {
+        userId,
+        enrollmentId,
+        termsVersion: latestTerms.version,
+      },
+    });
+  }
+}
+
 const initiateHdfcCheckout = asyncHandler(async (req, res) => {
   const { enrollmentId } = req.body;
+  const latestTerms = await prisma.termsVersion.findFirst({
+    orderBy: { version: 'desc' },
+  });
+
   if (enrollmentId) {
     const existingEnrollment = await prisma.enrollment.findFirst({
       where: {
@@ -1146,6 +1169,14 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
     });
 
     if (existingEnrollment) {
+      await ensureTermsAcceptedForEnrollment(prisma, req.user.id, existingEnrollment.id, latestTerms);
+      if (latestTerms && !existingEnrollment.termsAcceptedVersion) {
+        await prisma.enrollment.update({
+          where: { id: existingEnrollment.id },
+          data: { termsAcceptedVersion: latestTerms.version },
+        });
+      }
+
       const orderResult = await paymentService.createOrder({
         enrollmentId: existingEnrollment.id,
         user: req.user,
@@ -1167,48 +1198,44 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
     amount,
     normalizedTrack,
     referredTpo,
+    designationName: resolvedDesignation,
+    companyName: resolvedCompanyName,
+    internshipId: resolvedInternshipId,
   } = await prepareModalCheckoutData(req.body, req.user);
 
   const { frontendGithubUrl, backendGithubUrl } = extractGithubRepos(req.body);
-  const latestTerms = await prisma.termsVersion.findFirst({
-    orderBy: { version: 'desc' },
-  });
 
-  const enrollment = await prisma.enrollment.create({
-    data: {
-      userId: user.id,
-      planId: plan.id,
-      projectId: project ? project.id : null,
-      track: normalizedTrack,
-      status: ENROLLMENT_STATUS.PENDING_PAYMENT,
-      paymentStatus: PAYMENT_STATUS.CREATED,
-      termsAcceptedVersion: latestTerms ? latestTerms.version : null,
-      projectAssignedAt: project ? new Date() : null,
-      priceSnapshot: {
-        amount,
-        basePrice: resolvedQuote?.basePrice ? resolvedQuote.basePrice * 100 : amount,
-        discountPercent: resolvedQuote?.concessionPercent || 0,
-        currency: 'INR',
-        discount: resolvedQuote?.discountAmount ? resolvedQuote.discountAmount * 100 : 0,
-        payableAmount: amount,
-        ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
-        ...(backendGithubUrl ? { backendGithubUrl } : {}),
-        ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
-      },
-    },
-  });
-
-  if (latestTerms) {
-    await prisma.termsAcceptance.create({
+  const enrollment = await prisma.$transaction(async (tx) => {
+    const createdEnrollment = await tx.enrollment.create({
       data: {
         userId: user.id,
-        enrollmentId: enrollment.id,
-        termsVersion: latestTerms.version,
-        ipAddress: req.ip || null,
-        userAgent: req.get('user-agent') || null,
+        planId: plan.id,
+        projectId: project ? project.id : null,
+        track: normalizedTrack,
+        status: ENROLLMENT_STATUS.PENDING_PAYMENT,
+        paymentStatus: PAYMENT_STATUS.CREATED,
+        termsAcceptedVersion: latestTerms ? latestTerms.version : null,
+        projectAssignedAt: project ? new Date() : null,
+        priceSnapshot: {
+          amount,
+          basePrice: resolvedQuote?.basePrice ? resolvedQuote.basePrice * 100 : amount,
+          discountPercent: resolvedQuote?.concessionPercent || 0,
+          currency: 'INR',
+          discount: resolvedQuote?.discountAmount ? resolvedQuote.discountAmount * 100 : 0,
+          payableAmount: amount,
+          designationName: resolvedDesignation || null,
+          companyName: resolvedCompanyName || null,
+          internshipId: resolvedInternshipId || null,
+          ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
+          ...(backendGithubUrl ? { backendGithubUrl } : {}),
+          ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
+        },
       },
     });
-  }
+
+    await ensureTermsAcceptedForEnrollment(tx, user.id, createdEnrollment.id, latestTerms);
+    return createdEnrollment;
+  });
 
   const orderResult = await paymentService.createOrder({
     enrollmentId: enrollment.id,
