@@ -53,8 +53,29 @@ const markAllNotificationsRead = asyncHandler(async (req, res) => {
   ok(res, { updatedCount: result.count });
 });
 
+const deleteNotification = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const existing = await prisma.notification.findUnique({ where: { id } });
+  if (!existing || existing.userId !== req.user.id) {
+    throw ApiError.notFound('Notification not found.');
+  }
+
+  await prisma.notification.delete({ where: { id } });
+  ok(res, { deletedId: id });
+});
+
+const clearNotifications = asyncHandler(async (req, res) => {
+  const result = await prisma.notification.deleteMany({
+    where: { userId: req.user.id },
+  });
+
+  ok(res, { deletedCount: result.count });
+});
+
 module.exports = {
   listNotifications,
   markNotificationRead,
   markAllNotificationsRead,
+  deleteNotification,
+  clearNotifications,
 };
