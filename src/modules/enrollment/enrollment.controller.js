@@ -19,8 +19,6 @@ const {
   TEAM_STATUS,
   MEMBER_STATUS,
 } = require('../../common/constants');
-const { sendPaymentSuccessEmail } = require('../../libs/email');
-const { computeTeamReadiness } = require('../teams/teams.controller');
 const { notifyAdmins } = require('../notifications/services/notifications.service');
 const { syncProjectTasksToEnrollment } = require('../admin/services/project-task-sync.service');
 const { normalizeReferralCode } = require('../admin/services/tpo-code.util');
@@ -29,7 +27,7 @@ const { InternshipsService } = require('../internships/services/internships.serv
 const { InternshipsModel } = require('../internships/internships.model');
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
-const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
+const { activateEnrollmentEngine } = require('./services/enrollment.service');
 
 const QUOTE_TTL_HOURS = 24;
 const GITHUB_URL_PREFIX = 'https://github.com/';
@@ -74,13 +72,30 @@ const submitChangeTrainerRequest = asyncHandler(async (req, res) => {
     include: {
       trainerAssignments: {
         where: { active: true },
+        orderBy: { assignedAt: 'desc' },
         take: 1,
+      },
+      team: {
+        include: {
+          trainerAssignments: {
+            where: { active: true },
+            orderBy: { assignedAt: 'desc' },
+            take: 1,
+          },
+        },
       },
     },
   });
 
   if (!enrollment) {
     throw ApiError.notFound('Enrollment not found or does not belong to you.');
+  }
+
+  if (![ENROLLMENT_STATUS.ACTIVE, ENROLLMENT_STATUS.IN_PROGRESS].includes(enrollment.status)) {
+    throw ApiError.unprocessable(
+      'ENROLLMENT_NOT_ACTIVE',
+      'Trainer change requests can only be submitted for active enrollments.',
+    );
   }
 
   // Check for existing pending request
@@ -95,7 +110,10 @@ const submitChangeTrainerRequest = asyncHandler(async (req, res) => {
     );
   }
 
-  const currentTrainerId = enrollment.trainerAssignments?.[0]?.trainerId || null;
+  const currentTrainerId =
+    enrollment.trainerAssignments?.[0]?.trainerId ||
+    enrollment.team?.trainerAssignments?.[0]?.trainerId ||
+    null;
 
   const changeRequest = await prisma.trainerChangeRequest.create({
     data: {

@@ -294,7 +294,7 @@ describe('PAY-19: Admin Payment Reconciliation (Sync) and Refunds API', () => {
         events: [],
       });
 
-      const result = await paymentService.adminRefundPayment('ord_123', {
+      await paymentService.adminRefundPayment('ord_123', {
         amount: 1500, // ₹1500 in rupees
         reason: 'Partial discount credit refund',
         adminUser: mockAdminUser,

@@ -7,7 +7,6 @@ const {
 const {
   PAYMENT_STATUS,
   PAYMENT_PROVIDERS,
-  SESSION_EXPIRY_MS,
 } = require('../../../modules/payments/constants/payment.constants');
 const { ENROLLMENT_STATUS } = require('../../../common/constants');
 
