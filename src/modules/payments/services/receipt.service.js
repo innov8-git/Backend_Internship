@@ -40,6 +40,7 @@ class ReceiptService {
         user: true,
         enrollment: {
           include: {
+            team: true,
             plan: {
               include: {
                 designation: true,
@@ -200,8 +201,31 @@ class ReceiptService {
 
         // Table Row
         const rowY = tableY + 28;
-        doc.fillColor('#0F172A').fontSize(9).font('Helvetica-Bold').text(planName, 52, rowY);
-        doc.fillColor('#64748B').fontSize(8).font('Helvetica').text(`Enrollment ID: ${payment.enrollmentId}`, 52, rowY + 13);
+        const snapshot = payment.enrollment?.priceSnapshot || {};
+        const isTeamOrder =
+          payment.enrollment?.enrollmentType === 'TEAM' ||
+          Boolean(payment.enrollment?.teamId) ||
+          Number(snapshot.seatCount) > 1;
+        const seatCount = Number(snapshot.seatCount) || payment.enrollment?.team?.targetSize || 1;
+        const groupDisc = Number(snapshot.groupDiscountPercent) || 0;
+        const teamName = payment.enrollment?.team?.name || null;
+        const teamCollege = payment.enrollment?.team?.college || null;
+
+        const itemTitle = isTeamOrder
+          ? `${planName} (Group · ${seatCount} Members)`
+          : planName;
+        const itemSubline = isTeamOrder
+          ? [
+              teamName ? `Team: ${teamName}` : null,
+              teamCollege ? `College: ${teamCollege}` : null,
+              groupDisc > 0 ? `Group Discount: ${groupDisc}%` : null,
+            ]
+              .filter(Boolean)
+              .join(' | ') || `Enrollment ID: ${payment.enrollmentId}`
+          : `Enrollment ID: ${payment.enrollmentId}`;
+
+        doc.fillColor('#0F172A').fontSize(9).font('Helvetica-Bold').text(itemTitle, 52, rowY);
+        doc.fillColor('#64748B').fontSize(8).font('Helvetica').text(itemSubline, 52, rowY + 13, { width: 240 });
         doc.fillColor('#334155').fontSize(9).font('Helvetica').text(domainName, 300, rowY);
         doc.text(`${durationMonths} Months`, 410, rowY);
         doc.fillColor('#0F172A').fontSize(9).font('Helvetica-Bold').text(`Rs. ${totalAmount.toFixed(2)}`, 470, rowY, { align: 'right', width: 75 });

@@ -310,11 +310,19 @@ async function sendCertificateIssuedEmail(to, name, certificateNo, designationNa
   });
 }
 
-async function sendTeamInviteEmail(to, leaderName, teamName, token) {
+async function sendTeamInviteEmail(to, leaderName, teamName, token, options = {}) {
   const inviteUrl = `${config.clientUrl || 'http://localhost:5173'}/team/invite/${encodeURIComponent(token)}`;
+  const collegeLine = options?.college
+    ? `<p><strong>College requirement:</strong> This team is for students of <strong>${options.college}</strong>.</p>`
+    : '';
+  const paymentLine = options?.isPaid
+    ? `<p><strong>No payment required from you:</strong> Your team leader has already covered the consolidated team fee — accept the invite to join and start right away.</p>`
+    : `<p><strong>No individual payment required:</strong> Your team leader handles the consolidated team payment.</p>`;
   const html = `
     <h2>You're invited to join team ${teamName}!</h2>
     <p><strong>${leaderName || 'A teammate'}</strong> invited you to collaborate on their internship team.</p>
+    ${collegeLine}
+    ${paymentLine}
     <p><a href="${inviteUrl}" style="display:inline-block;padding:12px 24px;background:#4F46E5;color:white;text-decoration:none;border-radius:8px;">View Invitation</a></p>
   `;
   return sendEmail({
@@ -323,7 +331,7 @@ async function sendTeamInviteEmail(to, leaderName, teamName, token) {
     html,
     template: 'team-invite',
     link: inviteUrl,
-    payload: { teamName, leaderName },
+    payload: { teamName, leaderName, college: options?.college || null, isPaid: Boolean(options?.isPaid) },
   });
 }
 

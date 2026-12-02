@@ -33,6 +33,10 @@ router.use(authenticate, authorize(ROLES.ADMIN));
 // ─── Dashboard Stats ─────────────────────────────────────────────────────────
 router.get('/stats', adminController.getAdminStats);
 
+// ─── Platform Settings (Group Discount) ──────────────────────────────────────
+router.get('/settings/group-discount', adminCatalogController.getGroupDiscountSetting);
+router.patch('/settings/group-discount', adminCatalogController.updateGroupDiscountSetting);
+
 // ─── Catalog: Designations ───────────────────────────────────────────────────
 router.get('/designations', adminCatalogController.listAdminDesignations);
 router.post('/designations', adminCatalogController.createDesignation);

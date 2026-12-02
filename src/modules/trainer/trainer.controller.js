@@ -28,6 +28,7 @@ const {
   createNotificationsForUsers,
   notifyAdmins,
 } = require('../notifications/services/notifications.service');
+const { reconcileTaskUnlocks } = require('../tasks/services/task-unlock.service');
 const logger = require('../../libs/logger');
 
 const NOT_ASSIGNED_MESSAGE = "This submission isn't assigned to you.";
@@ -141,29 +142,7 @@ async function nextCertificateNo() {
 }
 
 async function unlockDependents(enrollmentId, teamId) {
-  const where = teamId ? { teamId } : { enrollmentId };
-
-  const allProgress = await prisma.taskProgress.findMany({
-    where,
-    include: { task: true },
-  });
-
-  const approvedTaskIds = new Set(
-    allProgress.filter((p) => p.status === TASK_STATUS.APPROVED).map((p) => p.taskId),
-  );
-
-  const lockedProgress = allProgress.filter((p) => p.status === TASK_STATUS.LOCKED);
-
-  for (const p of lockedProgress) {
-    const prereqs = parseJsonArray(p.task?.prerequisiteTaskIds);
-    const allPrereqsApproved = prereqs.length === 0 || prereqs.every((id) => approvedTaskIds.has(id));
-    if (allPrereqsApproved) {
-      await prisma.taskProgress.update({
-        where: { id: p.id },
-        data: { status: TASK_STATUS.AVAILABLE },
-      });
-    }
-  }
+  return reconcileTaskUnlocks({ enrollmentId, teamId, db: prisma });
 }
 
 async function checkCertificateEligibility(enrollmentId, teamId) {

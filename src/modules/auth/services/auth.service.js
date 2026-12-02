@@ -455,6 +455,29 @@ class AuthService {
     });
     if (!user) throw ApiError.unauthorized('UNAUTHENTICATED', 'User not found.');
 
+    // Prevent changing college while belonging to an active or forming team (same-college integrity)
+    if (data.college !== undefined && prisma.teamMember?.findFirst) {
+      const { normalizeCollegeName } = require('../../settings/platform-settings.service');
+      const prevNorm = normalizeCollegeName(user.college);
+      const nextNorm = normalizeCollegeName(data.college);
+      if (prevNorm && prevNorm !== nextNorm) {
+        const activeTeamMembership = await prisma.teamMember.findFirst({
+          where: {
+            userId,
+            status: 'JOINED',
+            team: { status: { not: 'DISBANDED' } },
+          },
+          select: { id: true, team: { select: { name: true, college: true } } },
+        });
+        if (activeTeamMembership) {
+          throw ApiError.conflict(
+            'COLLEGE_LOCKED_BY_TEAM',
+            `Your college cannot be changed while you are in team "${activeTeamMembership.team?.name || 'your team'}".`,
+          );
+        }
+      }
+    }
+
     const isTrainer = user.userRoles.some((ur) => ur.role?.name === 'TRAINER');
 
     await prisma.$transaction(async (tx) => {

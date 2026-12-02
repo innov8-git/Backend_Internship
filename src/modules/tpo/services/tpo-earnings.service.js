@@ -25,9 +25,10 @@ function maskStudentEmail(email) {
  * - PERCENTAGE: commissionValue is basis points (e.g. 1000 = 10.00%, 1250 = 12.50%).
  * Commission is capped at paymentAmountPaise so it can never exceed what the student paid.
  */
-function calculateCommissionPaise(paymentAmountPaise, commissionType, commissionValue) {
+function calculateCommissionPaise(paymentAmountPaise, commissionType, commissionValue, seatCount = 1) {
   const paid = Math.max(0, Math.round(Number(paymentAmountPaise) || 0));
   const rate = Math.max(0, Math.round(Number(commissionValue) || 0));
+  const seats = Math.max(1, Math.round(Number(seatCount) || 1));
   if (paid === 0 || rate === 0) return 0;
 
   if (commissionType === TPO_COMMISSION_TYPE.PERCENTAGE) {
@@ -35,7 +36,7 @@ function calculateCommissionPaise(paymentAmountPaise, commissionType, commission
     return Math.min(paid, Math.round((paid * clampedBps) / 10000));
   }
 
-  return Math.min(paid, rate);
+  return Math.min(paid, rate * seats);
 }
 
 /**
@@ -70,6 +71,7 @@ async function recordTpoEarningForPayment(
     currency = 'INR',
     explicitTpoId = null,
     explicitReferralCode = null,
+    seatCount = null,
   },
 ) {
   if (!enrollmentId || !paymentId || !studentId) return null;
@@ -83,26 +85,36 @@ async function recordTpoEarningForPayment(
 
   let tpoId = explicitTpoId || null;
   let referralCodeUsed = explicitReferralCode || null;
+  let resolvedSeatCount = Number(seatCount) > 0 ? Math.round(Number(seatCount)) : null;
 
-  if (!tpoId) {
+  if (!tpoId || !resolvedSeatCount) {
     const [enrollment, student] = await Promise.all([
-      db.enrollment.findUnique({
-        where: { id: enrollmentId },
-        select: { priceSnapshot: true },
-      }),
-      db.user.findUnique({
-        where: { id: studentId },
-        select: { referredByTpoId: true, referralCodeUsed: true },
-      }),
+      typeof db.enrollment?.findUnique === 'function'
+        ? db.enrollment.findUnique({
+            where: { id: enrollmentId },
+            select: { priceSnapshot: true },
+          })
+        : Promise.resolve(null),
+      !tpoId && typeof db.user?.findUnique === 'function'
+        ? db.user.findUnique({
+            where: { id: studentId },
+            select: { referredByTpoId: true, referralCodeUsed: true },
+          })
+        : Promise.resolve(null),
     ]);
 
     const snapshot = enrollment?.priceSnapshot || {};
-    if (snapshot && typeof snapshot === 'object' && snapshot.tpoId) {
-      tpoId = snapshot.tpoId;
-      referralCodeUsed = referralCodeUsed || snapshot.referralCode || null;
-    } else if (student?.referredByTpoId) {
-      tpoId = student.referredByTpoId;
-      referralCodeUsed = referralCodeUsed || student.referralCodeUsed || null;
+    if (!resolvedSeatCount && snapshot && typeof snapshot === 'object' && Number(snapshot.seatCount) > 1) {
+      resolvedSeatCount = Math.round(Number(snapshot.seatCount));
+    }
+    if (!tpoId) {
+      if (snapshot && typeof snapshot === 'object' && snapshot.tpoId) {
+        tpoId = snapshot.tpoId;
+        referralCodeUsed = referralCodeUsed || snapshot.referralCode || null;
+      } else if (student?.referredByTpoId) {
+        tpoId = student.referredByTpoId;
+        referralCodeUsed = referralCodeUsed || student.referralCodeUsed || null;
+      }
     }
   }
 
@@ -124,6 +136,7 @@ async function recordTpoEarningForPayment(
     paidPaise,
     tpo.commissionType,
     tpo.commissionValue,
+    resolvedSeatCount || 1,
   );
 
   try {
