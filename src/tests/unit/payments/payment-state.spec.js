@@ -6,9 +6,7 @@ const {
 } = require('../../../modules/payments/services/payment-state.service');
 const {
   PAYMENT_STATUS,
-  VALID_TRANSITIONS,
 } = require('../../../modules/payments/constants/payment.constants');
-const ApiError = require('../../../utils/ApiError');
 
 describe('Unit: PaymentStateService (PAY-07)', () => {
   let mockPrisma;

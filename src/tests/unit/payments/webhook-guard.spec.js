@@ -6,7 +6,6 @@ const {
 } = require('../../../modules/payments/guards/hdfc-webhook.guard');
 const paymentsController = require('../../../modules/payments/payments.controller');
 const { paymentService } = require('../../../modules/payments/services/payment.service');
-const ApiError = require('../../../utils/ApiError');
 
 describe('Unit: Webhook Authentication Guard & Ingestion Endpoint (PAY-11)', () => {
   const validUser = 'rentyantra';
