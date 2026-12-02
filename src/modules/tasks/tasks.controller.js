@@ -24,6 +24,12 @@ const {
   notifyAdmins,
 } = require('../notifications/services/notifications.service');
 const { syncProjectTasksToEnrollment } = require('../admin/services/project-task-sync.service');
+const {
+  reconcileTaskUnlocks,
+  getTeamConcurrencyInfo,
+  WORKABLE_TASK_STATUSES,
+  UNAPPROVED_TASK_STATUSES,
+} = require('./services/task-unlock.service');
 const logger = require('../../libs/logger');
 
 const SUBMISSION_RULES = {
@@ -58,13 +64,14 @@ function parseJsonArray(value) {
   return [];
 }
 
-function progressDto(progress, taskDef = null, scopeProgressList = null) {
+function progressDto(progress, taskDef = null, scopeProgressList = null, teamMeta = null) {
   if (!progress) return null;
   const task = taskDef || progress.task;
+  const isTeamTask = Boolean(progress.teamId);
   const prereqIds = parseJsonArray(task?.prerequisiteTaskIds);
 
   let prerequisites = [];
-  if (prereqIds.length > 0 && Array.isArray(scopeProgressList)) {
+  if (!isTeamTask && prereqIds.length > 0 && Array.isArray(scopeProgressList)) {
     const byTaskId = new Map(scopeProgressList.map((p) => [p.taskId, p]));
     prerequisites = prereqIds.map((taskId) => {
       const match = byTaskId.get(taskId);
@@ -77,12 +84,37 @@ function progressDto(progress, taskDef = null, scopeProgressList = null) {
     });
   }
 
+  const activeWorkableCount = Array.isArray(scopeProgressList)
+    ? scopeProgressList.filter((p) => WORKABLE_TASK_STATUSES.includes(p.status)).length
+    : null;
+  const unapprovedCount = Array.isArray(scopeProgressList)
+    ? scopeProgressList.filter((p) => UNAPPROVED_TASK_STATUSES.includes(p.status)).length
+    : null;
+
   return {
     _id: progress.id,
     enrollmentId: progress.enrollmentId,
     teamId: progress.teamId || null,
     taskId: progress.taskId,
     status: progress.status,
+    assignedTo: progress.assignedTo
+      ? {
+          _id: progress.assignedTo.id,
+          name: progress.assignedTo.name,
+          email: progress.assignedTo.email || null,
+        }
+      : progress.assignedToId
+        ? { _id: progress.assignedToId, name: null, email: null }
+        : null,
+    assignedAt: progress.assignedAt || null,
+    unlockMode: isTeamTask ? 'TEAM_CONCURRENCY' : 'PREREQUISITE',
+    ...(isTeamTask && teamMeta && {
+      teamConcurrencyLimit: teamMeta.effectiveLimit,
+      teamUnapprovedCap: teamMeta.unapprovedCap,
+      teamJoinedCount: teamMeta.joinedCount,
+      activeWorkableCount,
+      unapprovedCount,
+    }),
     startedAt: progress.startedAt || null,
     submittedAt: progress.submittedAt || null,
     approvedAt: progress.approvedAt || null,
@@ -91,13 +123,13 @@ function progressDto(progress, taskDef = null, scopeProgressList = null) {
     prerequisites,
     task: task
       ? {
-        _id: task.id,
-        title: task.title,
-        sequence: task.sequence,
-        dayNumber: task.dayNumber || null,
-        estimatedHours: task.estimatedHours || null,
-        requiresTrainerReview: task.requiresTrainerReview,
-      }
+          _id: task.id,
+          title: task.title,
+          sequence: task.sequence,
+          dayNumber: task.dayNumber || null,
+          estimatedHours: task.estimatedHours || null,
+          requiresTrainerReview: task.requiresTrainerReview,
+        }
       : null,
   };
 }
@@ -164,10 +196,18 @@ async function loadUnlockedProgress(user, progressId) {
     where: { id: progressId },
     include: {
       task: true,
+      assignedTo: { select: { id: true, name: true, email: true } },
       enrollment: {
         include: {
           payments: { orderBy: { createdAt: 'desc' }, take: 1 },
-          team: true,
+          team: {
+            include: {
+              members: {
+                where: { status: MEMBER_STATUS.JOINED },
+                include: { user: { select: { id: true, name: true, email: true } } },
+              },
+            },
+          },
         },
       },
     },
@@ -265,7 +305,13 @@ const listEnrollmentTasks = asyncHandler(async (req, res) => {
     where: { id },
     include: {
       project: { select: { id: true } },
-      team: { include: { members: true } },
+      team: {
+        include: {
+          members: {
+            include: { user: { select: { id: true, name: true, email: true } } },
+          },
+        },
+      },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
     },
   });
@@ -297,7 +343,10 @@ const listEnrollmentTasks = asyncHandler(async (req, res) => {
 
   let allScopeItems = await prisma.taskProgress.findMany({
     where,
-    include: { task: true },
+    include: {
+      task: true,
+      assignedTo: { select: { id: true, name: true, email: true } },
+    },
     orderBy: { task: { sequence: 'asc' } },
   });
 
@@ -314,7 +363,10 @@ const listEnrollmentTasks = asyncHandler(async (req, res) => {
         });
         allScopeItems = await prisma.taskProgress.findMany({
           where,
-          include: { task: true },
+          include: {
+            task: true,
+            assignedTo: { select: { id: true, name: true, email: true } },
+          },
           orderBy: { task: { sequence: 'asc' } },
         });
       }
@@ -323,18 +375,38 @@ const listEnrollmentTasks = asyncHandler(async (req, res) => {
     }
   }
 
+  const teamMeta = enrollment.teamId ? await getTeamConcurrencyInfo(enrollment.teamId) : null;
+  const joinedMembers = (enrollment.team?.members || [])
+    .filter((m) => m.status === MEMBER_STATUS.JOINED && m.userId)
+    .map((m) => ({
+      _id: m.userId,
+      userId: m.userId,
+      name: m.user?.name || m.name || m.email,
+      email: m.email,
+      isLeader: Boolean(m.isLeader),
+    }));
+
   const total = allScopeItems.length;
   const paged = allScopeItems.slice(skip, skip + limit);
 
-  ok(
-    res,
-    paginatedResponse(
-      paged.map((p) => progressDto(p, p.task, allScopeItems)),
+  ok(res, {
+    ...paginatedResponse(
+      paged.map((p) => progressDto(p, p.task, allScopeItems, teamMeta)),
       total,
       page,
       limit,
     ),
-  );
+    ...(enrollment.teamId && {
+      teamContext: {
+        teamId: enrollment.teamId,
+        leaderId: enrollment.team?.leaderId || null,
+        parallelLimit: teamMeta?.effectiveLimit || 1,
+        unapprovedCap: teamMeta?.unapprovedCap || 2,
+        joinedCount: teamMeta?.joinedCount || joinedMembers.length,
+        members: joinedMembers,
+      },
+    }),
+  });
 });
 
 /**
@@ -351,10 +423,16 @@ const getTaskContent = asyncHandler(async (req, res) => {
     ? { teamId: progress.teamId }
     : { enrollmentId: progress.enrollmentId };
 
-  const scopeProgressList = await prisma.taskProgress.findMany({
-    where: scopeWhere,
-    include: { task: true },
-  });
+  const [scopeProgressList, teamMeta] = await Promise.all([
+    prisma.taskProgress.findMany({
+      where: scopeWhere,
+      include: {
+        task: true,
+        assignedTo: { select: { id: true, name: true, email: true } },
+      },
+    }),
+    progress.teamId ? getTeamConcurrencyInfo(progress.teamId) : Promise.resolve(null),
+  ]);
 
   const locked = progress.status === TASK_STATUS.LOCKED;
 
@@ -374,13 +452,32 @@ const getTaskContent = asyncHandler(async (req, res) => {
     task.starterRepoUrl = definition.starterRepoUrl || null;
   }
 
-  const team = enrollment.team
-    ? { _id: enrollment.team.id, name: enrollment.team.name, repoUrl: enrollment.team.repoUrl || null }
+  const sourceTeam = progress.enrollment?.team || enrollment.team;
+  const joinedMembers = (sourceTeam?.members || [])
+    .filter((m) => m.status === MEMBER_STATUS.JOINED && m.userId)
+    .map((m) => ({
+      _id: m.userId,
+      userId: m.userId,
+      name: m.user?.name || m.name || m.email,
+      email: m.email,
+      isLeader: Boolean(m.isLeader),
+    }));
+
+  const team = sourceTeam
+    ? {
+        _id: sourceTeam.id,
+        name: sourceTeam.name,
+        leaderId: sourceTeam.leaderId || null,
+        repoUrl: sourceTeam.repoUrl || null,
+        parallelLimit: teamMeta?.effectiveLimit || 1,
+        unapprovedCap: teamMeta?.unapprovedCap || 2,
+        members: joinedMembers,
+      }
     : null;
 
   ok(res, {
     locked,
-    progress: progressDto(progress, definition, scopeProgressList),
+    progress: progressDto(progress, definition, scopeProgressList, teamMeta),
     task,
     enrollment: {
       _id: enrollment.id,
@@ -403,7 +500,9 @@ const startTask = asyncHandler(async (req, res) => {
   if (progress.status === TASK_STATUS.LOCKED) {
     throw ApiError.forbidden(
       'TASK_LOCKED',
-      'Complete the prerequisite tasks to unlock this one.',
+      progress.teamId
+        ? 'This task is locked until an active team task is submitted.'
+        : 'Complete the prerequisite tasks to unlock this one.',
     );
   }
 
@@ -411,16 +510,220 @@ const startTask = asyncHandler(async (req, res) => {
     throw ApiError.conflict('INVALID_TRANSITION', 'This task has already been started.');
   }
 
+  const now = new Date();
+  let updated;
+
+  if (progress.teamId) {
+    // Check if pre-assigned to another teammate
+    if (progress.assignedToId && progress.assignedToId !== req.user.id) {
+      const ownerName = progress.assignedTo?.name || 'another teammate';
+      throw ApiError.conflict(
+        'TASK_ASSIGNED_TO_OTHER',
+        `This task is assigned to ${ownerName}. Ask your team leader to reassign it first.`,
+      );
+    }
+
+    // Strict 1-active-task-per-member rule on teams
+    const existingActive = await prisma.taskProgress.findFirst({
+      where: {
+        teamId: progress.teamId,
+        assignedToId: req.user.id,
+        id: { not: id },
+        status: { in: WORKABLE_TASK_STATUSES },
+      },
+      include: { task: { select: { title: true, sequence: true } } },
+    });
+
+    if (existingActive) {
+      const label = existingActive.task?.sequence
+        ? `Task ${existingActive.task.sequence}`
+        : existingActive.task?.title || 'your current task';
+      throw ApiError.conflict(
+        'MEMBER_TASK_LIMIT',
+        `You already have an active task (${label}). Submit it before starting another.`,
+      );
+    }
+
+    // Atomic conditional claim to prevent race conditions when two teammates click Start at once
+    if (typeof prisma.taskProgress.updateMany === 'function') {
+      const claimResult = await prisma.taskProgress.updateMany({
+        where: {
+          id,
+          status: TASK_STATUS.AVAILABLE,
+          OR: [{ assignedToId: null }, { assignedToId: req.user.id }],
+        },
+        data: {
+          status: TASK_STATUS.IN_PROGRESS,
+          startedAt: now,
+          assignedToId: req.user.id,
+          assignedAt: progress.assignedAt || now,
+        },
+      });
+
+      if (claimResult.count === 0) {
+        throw ApiError.conflict(
+          'ALREADY_CLAIMED',
+          'This task was just started or assigned to another teammate.',
+        );
+      }
+
+      updated = await prisma.taskProgress.findUnique({
+        where: { id },
+        include: {
+          task: true,
+          assignedTo: { select: { id: true, name: true, email: true } },
+        },
+      });
+    } else {
+      updated = await prisma.taskProgress.update({
+        where: { id },
+        data: {
+          status: TASK_STATUS.IN_PROGRESS,
+          startedAt: now,
+          assignedToId: req.user.id,
+          assignedAt: progress.assignedAt || now,
+        },
+        include: {
+          task: true,
+          assignedTo: { select: { id: true, name: true, email: true } },
+        },
+      });
+    }
+  } else {
+    updated = await prisma.taskProgress.update({
+      where: { id },
+      data: {
+        status: TASK_STATUS.IN_PROGRESS,
+        startedAt: now,
+      },
+      include: { task: true },
+    });
+  }
+
+  await markEnrollmentInProgress(updated, enrollment);
+
+  ok(res, progressDto(updated));
+});
+
+/**
+ * PATCH /tasks/:id/assign — Team Leader (or Admin) assigns/reassigns a workable team task.
+ * Strictly enforces 1 active task per member on the target teammate.
+ */
+const assignTask = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { progress } = await loadUnlockedProgress(req.user, id);
+
+  if (!progress.teamId) {
+    throw ApiError.badRequest('NOT_A_TEAM_TASK', 'Task assignment is only available for team projects.');
+  }
+
+  const team = await prisma.team.findUnique({
+    where: { id: progress.teamId },
+    include: {
+      members: {
+        where: { status: MEMBER_STATUS.JOINED },
+        include: { user: { select: { id: true, name: true, email: true } } },
+      },
+    },
+  });
+
+  if (!team) throw ApiError.notFound('Team not found.');
+
+  const isLeader = team.leaderId === req.user.id;
+  const isAdmin = req.user.roles.includes(ROLES.ADMIN);
+  if (!isLeader && !isAdmin) {
+    throw ApiError.forbidden('FORBIDDEN', 'Only the team leader can assign or reassign tasks.');
+  }
+
+  if (!WORKABLE_TASK_STATUSES.includes(progress.status)) {
+    throw ApiError.conflict(
+      'INVALID_TRANSITION',
+      'Only unlocked, unsubmitted tasks can be assigned or reassigned.',
+    );
+  }
+
+  const rawAssignee = req.body?.assignedToId;
+  const targetUserId =
+    rawAssignee === null || rawAssignee === '' || rawAssignee === undefined
+      ? null
+      : String(rawAssignee).trim();
+
+  if (targetUserId) {
+    const targetMember = team.members.find((m) => m.userId === targetUserId);
+    if (!targetMember) {
+      throw ApiError.validationError([
+        { field: 'assignedToId', message: 'Selected user is not a joined member of this team.' },
+      ]);
+    }
+
+    // Strict 1-active-task-per-member check on the target teammate
+    const existingActive = await prisma.taskProgress.findFirst({
+      where: {
+        teamId: team.id,
+        assignedToId: targetUserId,
+        id: { not: id },
+        status: { in: WORKABLE_TASK_STATUSES },
+      },
+      include: { task: { select: { title: true, sequence: true } } },
+    });
+
+    if (existingActive) {
+      const label = existingActive.task?.sequence
+        ? `Task ${existingActive.task.sequence}`
+        : existingActive.task?.title || 'another task';
+      const targetName = targetMember.user?.name || targetMember.name || 'This teammate';
+      throw ApiError.conflict(
+        'MEMBER_TASK_LIMIT',
+        `${targetName} already has an active task (${label}). Unassign or wait for it to be submitted first.`,
+      );
+    }
+
+    const updated = await prisma.taskProgress.update({
+      where: { id },
+      data: {
+        assignedToId: targetUserId,
+        assignedAt: new Date(),
+      },
+      include: {
+        task: true,
+        assignedTo: { select: { id: true, name: true, email: true } },
+      },
+    });
+
+    if (targetUserId !== req.user.id) {
+      try {
+        await createNotification({
+          userId: targetUserId,
+          type: 'TASK_ASSIGNED',
+          title: `Task assigned: ${updated.task?.title || 'Task'}`,
+          message: `${req.user.name || 'Your team leader'} assigned "${updated.task?.title || 'a task'}" to you.`,
+          link: `/tasks/${updated.id}`,
+          metadata: { taskProgressId: updated.id, teamId: team.id },
+        });
+      } catch (err) {
+        logger.warn(`[Tasks] Failed to notify assigned teammate: ${err.message}`);
+      }
+    }
+
+    return ok(res, progressDto(updated));
+  }
+
+  // Unassign: if IN_PROGRESS with 0 submissions, reset back to AVAILABLE so another member can claim it
+  const resetToAvailable =
+    progress.status === TASK_STATUS.IN_PROGRESS && (progress.attempts || 0) === 0;
+
   const updated = await prisma.taskProgress.update({
     where: { id },
     data: {
-      status: TASK_STATUS.IN_PROGRESS,
-      startedAt: new Date(),
+      assignedToId: null,
+      assignedAt: null,
+      ...(resetToAvailable && { status: TASK_STATUS.AVAILABLE, startedAt: null }),
     },
-    include: { task: true },
+    include: {
+      task: true,
+      assignedTo: { select: { id: true, name: true, email: true } },
+    },
   });
-
-  await markEnrollmentInProgress(updated, enrollment);
 
   ok(res, progressDto(updated));
 });
@@ -447,6 +750,18 @@ const submitTask = asyncHandler(async (req, res) => {
         ? 'This task is already waiting for review.'
         : 'This task can no longer be submitted.',
     );
+  }
+
+  // For assigned team tasks, only the assigned teammate or the team leader can submit
+  if (progress.teamId && progress.assignedToId && progress.assignedToId !== req.user.id) {
+    const teamLeaderId = progress.enrollment?.team?.leaderId || enrollment?.team?.leaderId || null;
+    if (teamLeaderId !== req.user.id && !req.user.roles.includes(ROLES.ADMIN)) {
+      const ownerName = progress.assignedTo?.name || 'another teammate';
+      throw ApiError.forbidden(
+        'TASK_ASSIGNED_TO_OTHER',
+        `This task is assigned to ${ownerName}. Only the assigned member or the team leader can submit it.`,
+      );
+    }
   }
 
   const files = req.files || [];
@@ -553,6 +868,21 @@ const submitTask = asyncHandler(async (req, res) => {
 
   await markEnrollmentInProgress(progress, enrollment);
 
+  // Option B: For active teams, immediately unlock the next locked task slot on SUBMITTED
+  // (subject to the 2 * K total unapproved anti-spam cap).
+  let unlockedTaskIds = [];
+  if (progress.teamId) {
+    try {
+      const unlockResult = await reconcileTaskUnlocks({
+        enrollmentId: enrollment.id,
+        teamId: progress.teamId,
+      });
+      unlockedTaskIds = unlockResult.unlockedIds || [];
+    } catch (unlockErr) {
+      logger.warn(`[Tasks] Option B unlock on submit failed for team ${progress.teamId}: ${unlockErr.message}`);
+    }
+  }
+
   const enrollmentRepos = {
     frontendGithubUrl: frontendGithubUrl || enrollment?.priceSnapshot?.frontendGithubUrl || null,
     backendGithubUrl: backendGithubUrl || enrollment?.priceSnapshot?.backendGithubUrl || null,
@@ -627,6 +957,7 @@ const submitTask = asyncHandler(async (req, res) => {
   created(res, {
     ...submissionDto(submission, enrollmentRepos),
     autoApproved: false,
+    unlockedTaskIds,
     assignedTrainer: assignedTrainer ? { _id: assignedTrainer.id, name: assignedTrainer.name } : null,
   });
 });
@@ -678,6 +1009,7 @@ module.exports = {
   listEnrollmentTasks,
   getTaskContent,
   startTask,
+  assignTask,
   submitTask,
   listTaskSubmissions,
 };

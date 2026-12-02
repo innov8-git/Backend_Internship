@@ -215,6 +215,7 @@ describe('Unit: Enrollment Activation Engine (PAY-13)', () => {
           designationId: 'desig_web_dev',
           domainId: 'domain_tech',
           durationMonths: 3,
+          projectId: null,
           status: SCHEDULE_STATUS.PUBLISHED,
         },
         orderBy: { version: 'desc' },
@@ -282,7 +283,7 @@ describe('Unit: Enrollment Activation Engine (PAY-13)', () => {
       // Team activated
       expect(mockPrisma.team.update).toHaveBeenCalledWith({
         where: { id: 'team_alpha_99' },
-        data: { status: TEAM_STATUS.ACTIVE },
+        data: { status: TEAM_STATUS.ACTIVE, paidAt: expect.any(Date) },
       });
 
       // Task seeded with teamId

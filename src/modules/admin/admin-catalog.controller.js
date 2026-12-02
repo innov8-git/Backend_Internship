@@ -17,6 +17,13 @@ const {
   ASSESSMENT_OPTION_COUNT,
 } = require('../../common/constants');
 const { addAudit } = require('../audit-log/audit-log.service');
+const {
+  getGroupDiscountPercent,
+  setGroupDiscountPercent,
+  MIN_TEAM_SIZE,
+  MAX_TEAM_SIZE,
+  MAX_INVITES_PER_REQUEST,
+} = require('../settings/platform-settings.service');
 
 const NAME_MIN = 2;
 const NAME_MAX = 60;
@@ -1114,6 +1121,33 @@ const publishAssessment = asyncHandler(async (req, res) => {
   });
 });
 
+// ─── Platform Group Discount Setting ─────────────────────────────────────────
+
+const getGroupDiscountSetting = asyncHandler(async (_req, res) => {
+  const groupDiscountPercent = await getGroupDiscountPercent(prisma);
+  ok(res, {
+    groupDiscountPercent,
+    minTeamSize: MIN_TEAM_SIZE,
+    maxTeamSize: MAX_TEAM_SIZE,
+    maxInvites: MAX_INVITES_PER_REQUEST,
+  });
+});
+
+const updateGroupDiscountSetting = asyncHandler(async (req, res) => {
+  const result = await setGroupDiscountPercent(req.body?.groupDiscountPercent, {
+    actorId: req.user.id,
+    ip: req.ip,
+    db: prisma,
+  });
+
+  ok(res, {
+    ...result,
+    minTeamSize: MIN_TEAM_SIZE,
+    maxTeamSize: MAX_TEAM_SIZE,
+    maxInvites: MAX_INVITES_PER_REQUEST,
+  });
+});
+
 module.exports = {
   listAdminDesignations,
   createDesignation,
@@ -1133,4 +1167,6 @@ module.exports = {
   getAdminAssessment,
   saveAssessmentDraft,
   publishAssessment,
+  getGroupDiscountSetting,
+  updateGroupDiscountSetting,
 };

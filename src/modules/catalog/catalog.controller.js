@@ -1,6 +1,13 @@
 const { prisma } = require('../../database');
 const { ApiError, asyncHandler, ok, parsePagination, paginatedResponse } = require('../../utils');
 const { PUBLISH_STATUS } = require('../../common/constants');
+const {
+  getGroupDiscountPercent,
+  MIN_TEAM_SIZE,
+  MAX_TEAM_SIZE,
+  MAX_INVITES_PER_REQUEST,
+  normalizeCollegeName,
+} = require('../settings/platform-settings.service');
 
 function catalogEntryDto(entry) {
   if (!entry) return null;
@@ -205,10 +212,72 @@ const getSchedulePreview = asyncHandler(async (req, res) => {
   });
 });
 
+/**
+ * GET /group-pricing (public) — returns current admin-configured group discount & team size bounds.
+ */
+const getGroupPricing = asyncHandler(async (_req, res) => {
+  const groupDiscountPercent = await getGroupDiscountPercent(prisma);
+  ok(res, {
+    groupDiscountPercent,
+    minTeamSize: MIN_TEAM_SIZE,
+    maxTeamSize: MAX_TEAM_SIZE,
+    maxInvites: MAX_INVITES_PER_REQUEST,
+  });
+});
+
+/**
+ * GET /colleges?q=... (public) — distinct standardized college names from TPOs, teams & users for autocomplete.
+ */
+const listColleges = asyncHandler(async (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 25));
+
+  const [tpoRows, teamRows, userRows] = await Promise.all([
+    prisma.tpo.findMany({
+      where: { isActive: true },
+      select: { college: true },
+      take: 200,
+    }),
+    prisma.team.findMany({
+      where: { college: { not: '' } },
+      select: { college: true },
+      take: 200,
+    }),
+    prisma.user.findMany({
+      where: { college: { not: null } },
+      select: { college: true },
+      take: 200,
+    }),
+  ]);
+
+  const byNormalized = new Map();
+  for (const row of [...tpoRows, ...teamRows, ...userRows]) {
+    const raw = typeof row?.college === 'string' ? row.college.trim() : '';
+    const norm = normalizeCollegeName(raw);
+    if (!norm || norm.length < 2) continue;
+    if (!byNormalized.has(norm)) {
+      byNormalized.set(norm, raw);
+    }
+  }
+
+  let items = Array.from(byNormalized.values()).sort((a, b) => a.localeCompare(b));
+  if (q) {
+    const qNorm = normalizeCollegeName(q);
+    items = items.filter((name) => {
+      const n = normalizeCollegeName(name);
+      return name.toLowerCase().includes(q) || (qNorm && n.includes(qNorm));
+    });
+  }
+
+  ok(res, { items: items.slice(0, limit), total: items.length });
+});
+
 module.exports = {
   listDesignations,
   getDesignation,
   listDomains,
   listPlans,
   getSchedulePreview,
+  getGroupPricing,
+  listColleges,
 };

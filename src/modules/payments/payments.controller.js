@@ -16,12 +16,13 @@ const { receiptService } = require('./services/receipt.service');
  * Creates or reuses a payment order for the specified enrollment.
  */
 const createPaymentOrder = asyncHandler(async (req, res) => {
-  const { enrollmentId, provider } = req.body;
+  const { enrollmentId, provider, referralCode } = req.body;
 
   const result = await paymentService.createOrder({
     enrollmentId,
     user: req.user,
     preferredProvider: provider,
+    referralCode,
   });
 
   created(res, result);

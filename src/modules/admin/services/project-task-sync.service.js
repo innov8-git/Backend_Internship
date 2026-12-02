@@ -2,6 +2,7 @@
 
 const { prisma } = require('../../../database');
 const { SCHEDULE_STATUS, TASK_STATUS, ENROLLMENT_STATUS } = require('../../../common/constants');
+const { reconcileTaskUnlocks } = require('../../tasks/services/task-unlock.service');
 
 function normalizeTrack(track) {
   return String(track || 'web').toLowerCase() === 'app' ? 'app' : 'web';
@@ -469,9 +470,12 @@ async function syncProjectTasksToEnrollment(
         enrollmentId: enrollment.id,
         teamId: enrollment.teamId || null,
         taskId: def.id,
-        status: prereqsSatisfied ? TASK_STATUS.AVAILABLE : TASK_STATUS.LOCKED,
+        status:
+          !enrollment.teamId && prereqsSatisfied
+            ? TASK_STATUS.AVAILABLE
+            : TASK_STATUS.LOCKED,
       });
-    } else if (existing.status === TASK_STATUS.LOCKED && prereqsSatisfied) {
+    } else if (!enrollment.teamId && existing.status === TASK_STATUS.LOCKED && prereqsSatisfied) {
       toUnlockIds.push(existing.id);
     }
   }
@@ -484,6 +488,14 @@ async function syncProjectTasksToEnrollment(
     await prisma.taskProgress.updateMany({
       where: { id: { in: toUnlockIds } },
       data: { status: TASK_STATUS.AVAILABLE },
+    });
+  }
+
+  // Unlock initial parallel tasks for ACTIVE teams via single source of truth
+  if (enrollment.teamId) {
+    await reconcileTaskUnlocks({
+      enrollmentId: enrollment.id,
+      teamId: enrollment.teamId,
     });
   }
 

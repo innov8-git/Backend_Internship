@@ -213,6 +213,7 @@ model User {
   auditLogs          AuditLog[]
   sopAccessLogs      SopAccessLog[]
   taskSubmissions             TaskSubmission[]     @relation("Submitter")
+  assignedTaskProgress        TaskProgress[]       @relation("AssignedTaskProgress")
   reviews                     Review[]             @relation("Reviewer")
   reviewedTrainerApplications TrainerApplication[] @relation("TrainerApplicationReviewer")
   createdTrainerApplications  TrainerApplication[] @relation("TrainerApplicationCreatedUser")
@@ -422,9 +423,12 @@ model Quote {
   teamId          String?
   attemptId       String?
   score           Int?
-  basePrice       Int
-  discountPercent Float          @default(0)
-  payableAmount   Int
+  basePrice            Int
+  unitBasePrice        Int?
+  seatCount            Int            @default(1)
+  discountPercent      Float          @default(0)
+  groupDiscountPercent Float          @default(0)
+  payableAmount        Int
   currency        String         @default("INR")
   expiresAt       DateTime
   createdAt       DateTime       @default(now())
@@ -626,6 +630,8 @@ model TaskProgress {
   teamId           String?
   taskId           String
   status           TaskStatus    @default(LOCKED)
+  assignedToId     String?
+  assignedAt       DateTime?
   startedAt        DateTime?
   submittedAt      DateTime?
   approvedAt       DateTime?
@@ -636,11 +642,13 @@ model TaskProgress {
 
   enrollment  Enrollment       @relation(fields: [enrollmentId], references: [id])
   task        TaskDefinition   @relation(fields: [taskId], references: [id])
+  assignedTo  User?            @relation("AssignedTaskProgress", fields: [assignedToId], references: [id], onDelete: SetNull)
   submissions TaskSubmission[]
 
   @@index([enrollmentId])
   @@index([teamId])
   @@index([taskId])
+  @@index([assignedToId])
   @@map("task_progress")
 }
 
@@ -698,14 +706,19 @@ model TrainerAssignment {
 }
 
 model Team {
-  id        String     @id @default(uuid())
-  name      String
-  leaderId  String
-  planId    String
-  repoUrl   String?
-  status    TeamStatus @default(FORMING)
-  createdAt DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
+  id                String     @id @default(uuid())
+  name              String
+  leaderId          String
+  planId            String
+  targetSize        Int        @default(2)
+  parallelTaskLimit Int?
+  college           String     @default("")
+  collegeNormalized String     @default("")
+  repoUrl           String?
+  status            TeamStatus @default(FORMING)
+  paidAt            DateTime?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
 
   leader             User                @relation("TeamLeader", fields: [leaderId], references: [id])
   plan               InternshipPlan      @relation(fields: [planId], references: [id])
@@ -716,21 +729,24 @@ model Team {
 
   @@index([leaderId])
   @@index([planId])
+  @@index([collegeNormalized])
   @@map("teams")
 }
 
 model TeamMember {
-  id              String       @id @default(uuid())
-  teamId          String
-  userId          String?
-  email           String
-  name            String?
-  status          MemberStatus @default(INVITED)
-  isLeader        Boolean      @default(false)
-  inviteToken     String?      @unique
-  invitedAt       DateTime     @default(now())
-  joinedAt        DateTime?
-  inviteExpiresAt DateTime?
+  id                   String       @id @default(uuid())
+  teamId               String
+  userId               String?
+  email                String
+  name                 String?
+  collegeSnapshot      String?
+  termsAcceptedVersion Int?
+  status               MemberStatus @default(INVITED)
+  isLeader             Boolean      @default(false)
+  inviteToken          String?      @unique
+  invitedAt            DateTime     @default(now())
+  joinedAt             DateTime?
+  inviteExpiresAt      DateTime?
 
   team Team  @relation(fields: [teamId], references: [id])
   user User? @relation(fields: [userId], references: [id])
@@ -1112,4 +1128,15 @@ model TpoPayout {
   @@index([tpoId, paidAt])
   @@index([status])
   @@map("tpo_payouts")
+}
+
+// --- Platform Settings (Admin-editable global config e.g. group discount) ----
+
+model PlatformSetting {
+  key       String   @id
+  value     Json
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+
+  @@map("platform_settings")
 }

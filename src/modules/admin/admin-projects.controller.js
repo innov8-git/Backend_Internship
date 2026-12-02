@@ -90,7 +90,7 @@ function projectDto(project, { includeTemplates = true } = {}) {
 
 function assignmentDto(enrollment) {
   if (!enrollment) return null;
-  const student = enrollment.user;
+  const student = enrollment.team?.leader || enrollment.user;
   const plan = enrollment.plan;
   const domain = plan?.domain;
   const designation = plan?.designation;
@@ -100,6 +100,19 @@ function assignmentDto(enrollment) {
 
   return {
     enrollmentId: enrollment.id,
+    teamId: enrollment.teamId || null,
+    team: enrollment.team
+      ? {
+          _id: enrollment.team.id,
+          name: enrollment.team.name,
+          college: enrollment.team.college || null,
+          targetSize: enrollment.team.targetSize || null,
+          leaderId: enrollment.team.leaderId || null,
+          membersCount: Array.isArray(enrollment.team.members)
+            ? enrollment.team.members.length
+            : undefined,
+        }
+      : null,
     student: student
       ? {
           _id: student.id,
@@ -525,38 +538,67 @@ const listProjectAssignments = asyncHandler(async (req, res) => {
     ...(status === 'ASSIGNED' && { projectId: { not: null } }),
     ...(status === 'UNASSIGNED' && { projectId: null }),
     ...(search && {
-      user: {
-        OR: [
-          { name: { contains: String(search), mode: 'insensitive' } },
-          { email: { contains: String(search), mode: 'insensitive' } },
-        ],
-      },
+      OR: [
+        { user: { name: { contains: String(search), mode: 'insensitive' } } },
+        { user: { email: { contains: String(search), mode: 'insensitive' } } },
+        { team: { name: { contains: String(search), mode: 'insensitive' } } },
+        { team: { leader: { name: { contains: String(search), mode: 'insensitive' } } } },
+        { team: { leader: { email: { contains: String(search), mode: 'insensitive' } } } },
+        { project: { title: { contains: String(search), mode: 'insensitive' } } },
+      ],
     }),
   };
 
-  const [total, enrollments] = await Promise.all([
-    prisma.enrollment.count({ where }),
-    prisma.enrollment.findMany({
-      where,
-      include: {
-        user: true,
-        plan: {
-          include: {
-            domain: true,
-            designation: true,
-          },
-        },
-        project: {
-          select: PROJECT_LIST_SELECT,
+  const allEnrollments = await prisma.enrollment.findMany({
+    where,
+    include: {
+      user: true,
+      team: {
+        include: {
+          leader: { select: { id: true, name: true, email: true } },
+          members: { where: { status: MEMBER_STATUS.JOINED }, select: { id: true } },
         },
       },
-      orderBy: { createdAt: 'desc' },
-      skip,
-      take: limit,
-    }),
-  ]);
+      plan: {
+        include: {
+          domain: true,
+          designation: true,
+        },
+      },
+      project: {
+        select: PROJECT_LIST_SELECT,
+      },
+    },
+    orderBy: { createdAt: 'desc' },
+  });
 
-  ok(res, paginatedResponse(enrollments.map(assignmentDto), total, page, limit));
+  // For group enrollments, show strictly one row per group (the Team Leader's enrollment).
+  const seenTeams = new Map();
+  const deduped = [];
+  for (const enrollment of allEnrollments) {
+    if (!enrollment.teamId) {
+      deduped.push(enrollment);
+      continue;
+    }
+
+    const isLeaderRow = enrollment.team?.leaderId === enrollment.userId;
+    if (!seenTeams.has(enrollment.teamId)) {
+      const idx = deduped.length;
+      deduped.push(enrollment);
+      seenTeams.set(enrollment.teamId, { idx, isLeaderRow });
+    } else {
+      const prev = seenTeams.get(enrollment.teamId);
+      if (isLeaderRow && !prev.isLeaderRow) {
+        deduped[prev.idx] = enrollment;
+        seenTeams.set(enrollment.teamId, { idx: prev.idx, isLeaderRow: true });
+      }
+    }
+  }
+
+  const total = deduped.length;
+  const paged = deduped.slice(skip, skip + limit);
+
+  ok(res, paginatedResponse(paged.map(assignmentDto), total, page, limit));
 });
 
 /**
@@ -602,7 +644,12 @@ const assignProject = asyncHandler(async (req, res) => {
     },
     include: {
       user: true,
-      team: { include: { members: { where: { status: MEMBER_STATUS.JOINED }, include: { user: true } } } },
+      team: {
+        include: {
+          leader: { select: { id: true, name: true, email: true } },
+          members: { where: { status: MEMBER_STATUS.JOINED }, include: { user: true } },
+        },
+      },
       plan: { include: { domain: true, designation: true } },
       project: { include: { domain: true, designation: true } },
     },
@@ -686,6 +733,19 @@ const unassignProject = asyncHandler(async (req, res) => {
     throw ApiError.notFound('Enrollment not found.');
   }
 
+  if (enrollment.teamId) {
+    await prisma.enrollment.updateMany({
+      where: {
+        teamId: enrollment.teamId,
+        status: { not: 'CANCELLED' },
+      },
+      data: {
+        projectId: null,
+        projectAssignedAt: null,
+      },
+    });
+  }
+
   const updatedEnrollment = await prisma.enrollment.update({
     where: { id: enrollmentId },
     data: {
@@ -694,6 +754,12 @@ const unassignProject = asyncHandler(async (req, res) => {
     },
     include: {
       user: true,
+      team: {
+        include: {
+          leader: { select: { id: true, name: true, email: true } },
+          members: { where: { status: MEMBER_STATUS.JOINED }, select: { id: true } },
+        },
+      },
       plan: { include: { domain: true, designation: true } },
       project: { include: { domain: true, designation: true } },
     },

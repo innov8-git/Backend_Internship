@@ -10,5 +10,7 @@ router.get('/domains', catalogController.listDomains);
 router.get('/domains/:domainId/projects', getDomainProjects);
 router.get('/internship-plans', catalogController.listPlans);
 router.get('/internship-plans/:id/schedule-preview', catalogController.getSchedulePreview);
+router.get('/group-pricing', catalogController.getGroupPricing);
+router.get('/colleges', catalogController.listColleges);
 
 module.exports = router;

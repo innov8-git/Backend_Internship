@@ -25,6 +25,11 @@ const { normalizeReferralCode } = require('../admin/services/tpo-code.util');
 const { recordTpoEarningForPayment } = require('../tpo/services/tpo-earnings.service');
 const { InternshipsService } = require('../internships/services/internships.service');
 const { InternshipsModel } = require('../internships/internships.model');
+const {
+  getGroupDiscountPercent,
+  calculateGroupPricing,
+  MIN_TEAM_SIZE,
+} = require('../settings/platform-settings.service');
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
 const { activateEnrollmentEngine } = require('./services/enrollment.service');
@@ -196,8 +201,10 @@ function buildMentorDto(enrollment) {
   };
 }
 
-function quoteDto(quote) {
+function quoteDto(quote, extraPricing = null) {
   if (!quote) return null;
+  const seatCount = Number(quote.seatCount) || 1;
+  const unitBasePrice = quote.unitBasePrice ?? Math.round(quote.basePrice / Math.max(1, seatCount));
   return {
     _id: quote.id,
     quoteId: quote.id,
@@ -206,10 +213,21 @@ function quoteDto(quote) {
     enrollmentType: quote.enrollmentType,
     teamId: quote.teamId || null,
     attemptId: quote.attemptId || null,
+    seatCount,
+    unitBasePrice,
     basePrice: quote.basePrice,
     discountPercent: quote.discountPercent,
+    groupDiscountPercent: Number(quote.groupDiscountPercent) || 0,
     payableAmount: quote.payableAmount,
     currency: quote.currency || 'INR',
+    ...(extraPricing && {
+      planDiscountPercent: extraPricing.planDiscountPercent,
+      unitIndividualPrice: extraPricing.unitIndividualPrice,
+      groupSubtotal: extraPricing.groupSubtotal,
+      groupSavings: extraPricing.groupSavings,
+      totalSavings: extraPricing.totalSavings,
+      effectivePerMember: extraPricing.effectivePerMember,
+    }),
     expiresAt: quote.expiresAt,
     createdAt: quote.createdAt,
   };
@@ -259,7 +277,17 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     _id: enrollment.id,
     userId: enrollment.userId,
     teamId: enrollment.teamId || null,
-    team: team ? { _id: team.id, name: team.name } : null,
+    team: team
+      ? {
+          _id: team.id,
+          name: team.name,
+          leaderId: team.leaderId || null,
+          targetSize: team.targetSize || null,
+          college: team.college || null,
+          status: team.status || null,
+          paidAt: team.paidAt || null,
+        }
+      : null,
     planId: enrollment.planId,
     plan: formattedPlan,
     quoteId: enrollment.quoteId || null,
@@ -309,10 +337,35 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
 
 // ─── Terms Handlers ──────────────────────────────────────────────────────────
 
-const getLatestTerms = asyncHandler(async (_req, res) => {
-  const terms = await prisma.termsVersion.findFirst({
+const DEFAULT_TERMS_CONTENT = `# Terms and Conditions (v1)
+
+Welcome to the ALFRE Internship Portal. By enrolling in an individual or group internship program, you agree to the following terms:
+
+1. **Enrollment & Payment**: All fees are shown in INR and locked when you proceed to payment. For group enrollments, the Team Leader completes a single consolidated upfront payment covering all team seats with the applicable group discount; teammates join at ₹0.
+2. **Same-College Eligibility (Group Projects)**: All members of a group project must belong to the same college or university.
+3. **Academic Integrity & Submissions**: All task submissions, GitHub repositories, and deliverables must be your own (or your team's) authentic work.
+4. **Parallel Tasks & Reviews**: Group projects unlock tasks in parallel based on joined team members. Each member works on one active task at a time and submits work for trainer review.
+5. **Certificates**: Verified completion certificates are issued once all required milestones are approved by your assigned trainer.`;
+
+async function ensureLatestTerms() {
+  const existing = await prisma.termsVersion.findFirst({
     orderBy: { version: 'desc' },
   });
+  if (existing) return existing;
+
+  return prisma.termsVersion.upsert({
+    where: { version: 1 },
+    update: {},
+    create: {
+      version: 1,
+      content: DEFAULT_TERMS_CONTENT,
+      publishedAt: new Date(),
+    },
+  });
+}
+
+const getLatestTerms = asyncHandler(async (_req, res) => {
+  const terms = await ensureLatestTerms();
 
   if (!terms) {
     throw ApiError.notFound('Terms and conditions not found.');
@@ -340,9 +393,7 @@ const acceptTerms = asyncHandler(async (req, res) => {
     throw ApiError.forbidden('FORBIDDEN', 'You can only accept terms for your own enrollments.');
   }
 
-  const latest = await prisma.termsVersion.findFirst({
-    orderBy: { version: 'desc' },
-  });
+  const latest = await ensureLatestTerms();
   if (!latest) throw ApiError.notFound('Terms not found.');
 
   if (versionNum !== latest.version) {
@@ -384,40 +435,40 @@ const createQuote = asyncHandler(async (req, res) => {
   if (!planId) details.push({ field: 'planId', message: 'Choose a plan.' });
   if (details.length > 0) throw ApiError.validationError(details);
 
-  const plan = await prisma.internshipPlan.findUnique({
-    where: { id: String(planId).trim() },
-    include: { designation: true },
-  });
+  const normalizedPlanId = String(planId).trim();
+  const normalizedTeamId = teamId ? String(teamId).trim() : null;
+
+  const [plan, team, groupDiscountPercent] = await Promise.all([
+    prisma.internshipPlan.findUnique({
+      where: { id: normalizedPlanId },
+      include: { designation: true },
+    }),
+    normalizedTeamId
+      ? prisma.team.findUnique({
+          where: { id: normalizedTeamId },
+          include: { members: true },
+        })
+      : Promise.resolve(null),
+    normalizedTeamId ? getGroupDiscountPercent(prisma) : Promise.resolve(0),
+  ]);
+
   if (!plan || plan.status !== PUBLISH_STATUS.PUBLISHED) {
     throw ApiError.notFound('Plan not found.');
   }
 
-  // Assessment is optional (direct pricing & direct enrollment enabled);
-  // if the student has an attempt, honor the better discount between plan & attempt.
-  const attempt = await prisma.assessmentAttempt.findUnique({
-    where: {
-      userId_designationId: {
-        userId: req.user.id,
-        designationId: plan.designationId,
-      },
-    },
-  });
-
-  let team = null;
-  if (teamId) {
-    team = await prisma.team.findUnique({
-      where: { id: String(teamId).trim() },
-      include: { members: true },
-    });
+  if (normalizedTeamId) {
     if (!team) throw ApiError.notFound('Team not found.');
-    const isMember = team.members.some(
-      (m) => m.userId === req.user.id && [MEMBER_STATUS.JOINED, MEMBER_STATUS.INVITED].includes(m.status),
-    );
-    if (!isMember) {
-      throw ApiError.forbidden('FORBIDDEN', 'Join this team before requesting a team quote.');
-    }
     if (team.status === TEAM_STATUS.DISBANDED) {
       throw ApiError.badRequest('INVALID_TRANSITION', 'This team has been disbanded.');
+    }
+    if (team.paidAt || team.status === TEAM_STATUS.ACTIVE) {
+      throw ApiError.conflict('ALREADY_PAID', 'This team has already been paid for.');
+    }
+    if (team.leaderId !== req.user.id) {
+      throw ApiError.forbidden(
+        'LEADER_ONLY_PAYMENT',
+        'Only the team leader can request a consolidated team quote and complete payment.',
+      );
     }
     if (team.planId !== plan.id) {
       throw ApiError.validationError([
@@ -426,22 +477,67 @@ const createQuote = asyncHandler(async (req, res) => {
     }
   }
 
-  // Team quote discount is always 0%; individual uses direct plan discount (or assessment discount if higher)
   const planDiscount = Number(plan.discountPercent) || 0;
-  const attemptDiscount = Number(attempt?.discountPercent) || 0;
-  const discountPercent = team ? 0 : Math.max(planDiscount, attemptDiscount);
-  const payableAmount = Math.round(plan.basePrice * (1 - discountPercent / 100));
   const expiresAt = new Date(Date.now() + QUOTE_TTL_HOURS * 60 * 60 * 1000);
+
+  if (team) {
+    // Option A consolidated group pricing: extra groupDiscountPercent ON TOP of plan's individual price
+    const seatCount = Math.max(MIN_TEAM_SIZE, Number(team.targetSize) || MIN_TEAM_SIZE);
+    const pricing = calculateGroupPricing({
+      unitBasePrice: plan.basePrice,
+      planDiscountPercent: planDiscount,
+      groupDiscountPercent,
+      seatCount,
+    });
+
+    const quote = await prisma.quote.create({
+      data: {
+        userId: req.user.id,
+        planId: plan.id,
+        enrollmentType: ENROLLMENT_TYPE.TEAM,
+        teamId: team.id,
+        attemptId: null,
+        seatCount: pricing.seatCount,
+        unitBasePrice: pricing.unitBasePrice,
+        basePrice: pricing.totalBasePrice,
+        discountPercent: pricing.effectiveDiscountPercent,
+        groupDiscountPercent: pricing.groupDiscountPercent,
+        payableAmount: pricing.payableAmount,
+        currency: plan.currency || 'INR',
+        expiresAt,
+      },
+    });
+
+    return created(res, quoteDto(quote, pricing));
+  }
+
+  // Individual: assessment is optional; honor the better discount between plan & attempt.
+  const attempt = await prisma.assessmentAttempt.findUnique({
+    where: {
+      userId_designationId: {
+        userId: req.user.id,
+        designationId: plan.designationId,
+      },
+    },
+  });
+  const attemptDiscount = Number(attempt?.discountPercent) || 0;
+
+  // Individual uses direct plan discount (or assessment discount if higher)
+  const discountPercent = Math.max(planDiscount, attemptDiscount);
+  const payableAmount = Math.round(plan.basePrice * (1 - discountPercent / 100));
 
   const quote = await prisma.quote.create({
     data: {
       userId: req.user.id,
       planId: plan.id,
-      enrollmentType: team ? ENROLLMENT_TYPE.TEAM : ENROLLMENT_TYPE.INDIVIDUAL,
-      teamId: team ? team.id : null,
+      enrollmentType: ENROLLMENT_TYPE.INDIVIDUAL,
+      teamId: null,
       attemptId: attempt ? attempt.id : null,
+      seatCount: 1,
+      unitBasePrice: plan.basePrice,
       basePrice: plan.basePrice,
       discountPercent,
+      groupDiscountPercent: 0,
       payableAmount,
       currency: plan.currency || 'INR',
       expiresAt,
@@ -494,14 +590,24 @@ const createEnrollment = asyncHandler(async (req, res) => {
     );
   }
 
-  // Check team if applicable
+  // Check team if applicable (Single Payer: Team Leader only)
+  let quoteTeam = null;
   if (quote.teamId) {
-    const team = await prisma.team.findUnique({
+    quoteTeam = await prisma.team.findUnique({
       where: { id: quote.teamId },
       include: { members: true },
     });
-    if (!team || team.status === TEAM_STATUS.DISBANDED) {
+    if (!quoteTeam || quoteTeam.status === TEAM_STATUS.DISBANDED) {
       throw ApiError.badRequest('INVALID_TRANSITION', 'This team is no longer available.');
+    }
+    if (quoteTeam.leaderId !== req.user.id) {
+      throw ApiError.forbidden(
+        'LEADER_ONLY_PAYMENT',
+        'Only the team leader can enroll and pay for the team.',
+      );
+    }
+    if (quoteTeam.paidAt || quoteTeam.status === TEAM_STATUS.ACTIVE) {
+      throw ApiError.conflict('ALREADY_ENROLLED', 'This team has already been paid for.');
     }
   }
 
@@ -534,9 +640,34 @@ const createEnrollment = asyncHandler(async (req, res) => {
     orderBy: { createdAt: 'desc' },
   });
 
+  const seatCount = quote.teamId ? Math.max(MIN_TEAM_SIZE, Number(quote.seatCount) || quoteTeam?.targetSize || MIN_TEAM_SIZE) : 1;
+  const unitBasePrice = quote.unitBasePrice ?? Math.round(quote.basePrice / Math.max(1, seatCount));
+  const planDiscount = Number(quote.plan?.discountPercent) || 0;
+  const groupPricing = quote.teamId
+    ? calculateGroupPricing({
+        unitBasePrice,
+        planDiscountPercent: planDiscount,
+        groupDiscountPercent: Number(quote.groupDiscountPercent) || 0,
+        seatCount,
+      })
+    : null;
+
   const priceSnapshot = {
     basePrice: quote.basePrice,
+    unitBasePrice,
+    seatCount,
     discountPercent: quote.discountPercent,
+    groupDiscountPercent: Number(quote.groupDiscountPercent) || 0,
+    ...(groupPricing && {
+      planDiscountPercent: groupPricing.planDiscountPercent,
+      unitIndividualPrice: groupPricing.unitIndividualPrice,
+      groupSubtotal: groupPricing.groupSubtotal,
+      groupSavings: groupPricing.groupSavings,
+      totalSavings: groupPricing.totalSavings,
+      effectivePerMember: groupPricing.effectivePerMember,
+      isTeamPayer: true,
+      paidByLeaderId: req.user.id,
+    }),
     payableAmount: quote.payableAmount,
     currency: quote.currency || 'INR',
   };

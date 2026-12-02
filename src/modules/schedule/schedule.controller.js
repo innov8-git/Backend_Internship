@@ -143,7 +143,10 @@ const getStudentSchedule = asyncHandler(async (req, res) => {
   const progressList = enrollment.teamId
     ? await prisma.taskProgress.findMany({
         where: { teamId: enrollment.teamId },
-        include: { task: true },
+        include: {
+          task: true,
+          assignedTo: { select: { id: true, name: true, email: true } },
+        },
       })
     : enrollment.taskProgress || [];
   const taskMap = new Map();
@@ -153,6 +156,9 @@ const getStudentSchedule = asyncHandler(async (req, res) => {
         progressId: p.id,
         title: p.task.title,
         status: p.status,
+        assignedTo: p.assignedTo
+          ? { _id: p.assignedTo.id, name: p.assignedTo.name, email: p.assignedTo.email }
+          : null,
       });
     }
   });

@@ -15,6 +15,7 @@ const {
   TERMINAL_FAILURES,
 } = require('../constants/payment.constants');
 const { ENROLLMENT_STATUS } = require('../../../common/constants');
+const { normalizeReferralCode } = require('../../admin/services/tpo-code.util');
 
 /**
  * PaymentService
@@ -104,7 +105,7 @@ class PaymentService {
    * @param {string} [params.preferredProvider] - Optional gateway provider override
    * @returns {Promise<Object>} Formatted checkout response
    */
-  async createOrder({ enrollmentId, user, preferredProvider = null }) {
+  async createOrder({ enrollmentId, user, preferredProvider = null, referralCode = null }) {
     if (!enrollmentId || typeof enrollmentId !== 'string' || !enrollmentId.trim()) {
       throw ApiError.validationError([
         { field: 'enrollmentId', message: 'Enrollment is required.' },
@@ -136,6 +137,25 @@ class PaymentService {
     // 2. Ownership check
     if (enrollment.userId !== user.id) {
       throw ApiError.forbidden('FORBIDDEN', 'You can only pay for your own enrollments.');
+    }
+
+    // 2b. Single-payer team guard: only the team leader can initiate payment for a team enrollment
+    if (enrollment.teamId && typeof this.prisma.team?.findUnique === 'function') {
+      const team = await this.prisma.team.findUnique({
+        where: { id: enrollment.teamId },
+        select: { id: true, leaderId: true, status: true, paidAt: true },
+      });
+      if (team) {
+        if (team.leaderId !== user.id) {
+          throw ApiError.forbidden(
+            'LEADER_ONLY_PAYMENT',
+            'Only the team leader can complete the consolidated team payment.',
+          );
+        }
+        if (team.paidAt || team.status === 'ACTIVE') {
+          throw ApiError.conflict('ALREADY_PAID', 'This team has already been paid for.');
+        }
+      }
     }
 
     // 3. SD3: Unverified users cannot pay
@@ -179,7 +199,44 @@ class PaymentService {
     }
 
     // 7. Anti-tampering price calculation: Read directly from server snapshot in paise
-    const snapshot = enrollment.priceSnapshot || {};
+    const snapshot = { ...(enrollment.priceSnapshot || {}) };
+
+    // 7b. Optional TPO Reference Code validation & persistence on enrollment snapshot + user
+    const normalizedRefCode = referralCode ? normalizeReferralCode(referralCode) : '';
+    if (normalizedRefCode && typeof this.prisma.tpo?.findUnique === 'function') {
+      const tpo = await this.prisma.tpo.findUnique({
+        where: { referralCode: normalizedRefCode },
+        select: { id: true, status: true, referralCode: true, name: true, college: true },
+      });
+      if (!tpo || tpo.status !== 'ACTIVE') {
+        throw ApiError.validationError([
+          {
+            field: 'referralCode',
+            message: 'Invalid or inactive TPO reference code. Please check with your college TPO.',
+          },
+        ]);
+      }
+
+      snapshot.referralCode = tpo.referralCode;
+      snapshot.tpoId = tpo.id;
+
+      if (typeof this.prisma.enrollment?.update === 'function') {
+        await this.prisma.enrollment.update({
+          where: { id: enrollment.id },
+          data: { priceSnapshot: snapshot },
+        });
+      }
+      if (!enrollment.user?.referredByTpoId && typeof this.prisma.user?.update === 'function') {
+        await this.prisma.user.update({
+          where: { id: enrollment.userId },
+          data: {
+            referredByTpoId: tpo.id,
+            referralCodeUsed: tpo.referralCode,
+          },
+        });
+      }
+    }
+
     const amountInPaise = Number(snapshot.payableAmount);
     if (!amountInPaise || isNaN(amountInPaise) || amountInPaise <= 0) {
       throw ApiError.badRequest('INVALID_AMOUNT', 'Invalid enrollment payable amount.');
@@ -209,6 +266,15 @@ class PaymentService {
     let provider = preferredProvider;
     if (!provider) {
       provider = this.hdfc.isConfigured ? PAYMENT_PROVIDERS.HDFC : PAYMENT_PROVIDERS.MOCK;
+    } else if (
+      provider === PAYMENT_PROVIDERS.HDFC &&
+      !this.hdfc.isConfigured &&
+      process.env.NODE_ENV !== 'production'
+    ) {
+      logger.warn(
+        '[PaymentService] HDFC provider requested but credentials are not configured; falling back to mock provider for local development.',
+      );
+      provider = PAYMENT_PROVIDERS.MOCK;
     }
 
     const orderId = this.generateOrderId(enrollment.id);

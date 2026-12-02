@@ -106,8 +106,10 @@ function userDto(user) {
         teamMap.set(tm.team.id, {
           _id: tm.team.id,
           name: tm.team.name,
+          college: tm.team.college || null,
           isLeader: Boolean(tm.isLeader),
           status: tm.status,
+          teamStatus: tm.team.status,
         });
       }
     }
@@ -117,8 +119,10 @@ function userDto(user) {
         teamMap.set(t.id, {
           _id: t.id,
           name: t.name,
+          college: t.college || existing?.college || null,
           isLeader: true,
           status: existing?.status || 'JOINED',
+          teamStatus: t.status,
         });
       }
     }
@@ -308,7 +312,7 @@ const getAdminStats = asyncHandler(async (_req, res) => {
 
 const listUsers = asyncHandler(async (req, res) => {
   const { page, limit, skip } = parsePagination(req.query, 10);
-  const { search, role, status, trainerAssignment } = req.query;
+  const { search, role, status, trainerAssignment, teamId, sort } = req.query;
 
   const where = {
     ...(status && { status }),
@@ -325,9 +329,81 @@ const listUsers = asyncHandler(async (req, res) => {
       OR: [
         { name: { contains: String(search), mode: 'insensitive' } },
         { email: { contains: String(search), mode: 'insensitive' } },
+        {
+          teamsLed: {
+            some: {
+              status: { not: TEAM_STATUS.DISBANDED },
+              name: { contains: String(search), mode: 'insensitive' },
+            },
+          },
+        },
+        {
+          teamMemberships: {
+            some: {
+              status: { in: ['JOINED', 'INVITED'] },
+              team: {
+                status: { not: TEAM_STATUS.DISBANDED },
+                name: { contains: String(search), mode: 'insensitive' },
+              },
+            },
+          },
+        },
       ],
     }),
   };
+
+  if (teamId) {
+    where.AND = where.AND || [];
+    const normalizedTeamFilter = String(teamId).trim();
+    if (normalizedTeamFilter === 'in_group') {
+      where.AND.push({
+        OR: [
+          { teamsLed: { some: { status: { not: TEAM_STATUS.DISBANDED } } } },
+          {
+            teamMemberships: {
+              some: {
+                status: { in: ['JOINED', 'INVITED'] },
+                team: { status: { not: TEAM_STATUS.DISBANDED } },
+              },
+            },
+          },
+        ],
+      });
+    } else if (normalizedTeamFilter === 'individual') {
+      where.AND.push(
+        {
+          userRoles: {
+            some: {
+              role: { name: ROLES.STUDENT },
+            },
+          },
+        },
+        { teamsLed: { none: { status: { not: TEAM_STATUS.DISBANDED } } } },
+        {
+          teamMemberships: {
+            none: {
+              status: { in: ['JOINED', 'INVITED'] },
+              team: { status: { not: TEAM_STATUS.DISBANDED } },
+            },
+          },
+        },
+      );
+    } else {
+      where.AND.push({
+        OR: [
+          { teamsLed: { some: { id: normalizedTeamFilter } } },
+          {
+            teamMemberships: {
+              some: {
+                teamId: normalizedTeamFilter,
+                status: { in: ['JOINED', 'INVITED'] },
+              },
+            },
+          },
+        ],
+      });
+    }
+  }
 
   if (trainerAssignment === 'assigned') {
     where.AND = where.AND || [];
@@ -405,42 +481,40 @@ const listUsers = asyncHandler(async (req, res) => {
     );
   }
 
-  const [total, users] = await Promise.all([
-    prisma.user.count({ where }),
-    prisma.user.findMany({
-      where,
+  const [sortField, sortDirRaw] = String(sort || '').split(':');
+  const sortDir = sortDirRaw === 'asc' ? 'asc' : 'desc';
+  const isGroupSort = sortField === 'group';
+  const orderBy =
+    sortField === 'name'
+      ? { name: sortDir }
+      : sortField === 'createdAt'
+        ? { createdAt: sortDir }
+        : { createdAt: 'desc' };
+
+  const userInclude = {
+    referredByTpo: {
+      select: { id: true, name: true, college: true, referralCode: true },
+    },
+    userRoles: {
       include: {
-        referredByTpo: {
-          select: { id: true, name: true, college: true, referralCode: true },
-        },
-        userRoles: {
+        role: true,
+      },
+    },
+    teamsLed: {
+      select: { id: true, name: true, college: true, status: true },
+    },
+    teamMemberships: {
+      where: { status: { in: ['JOINED', 'INVITED'] } },
+      select: {
+        isLeader: true,
+        status: true,
+        team: { select: { id: true, name: true, college: true, status: true } },
+      },
+    },
+    enrollments: {
+      include: {
+        team: {
           include: {
-            role: true,
-          },
-        },
-        teamsLed: {
-          select: { id: true, name: true, status: true },
-        },
-        teamMemberships: {
-          where: { status: { in: ['JOINED', 'INVITED'] } },
-          select: {
-            isLeader: true,
-            status: true,
-            team: { select: { id: true, name: true, status: true } },
-          },
-        },
-        enrollments: {
-          include: {
-            team: {
-              include: {
-                trainerAssignments: {
-                  where: { active: true },
-                  include: {
-                    trainer: { select: { id: true, name: true, email: true } },
-                  },
-                },
-              },
-            },
             trainerAssignments: {
               where: { active: true },
               include: {
@@ -448,10 +522,47 @@ const listUsers = asyncHandler(async (req, res) => {
               },
             },
           },
-          orderBy: { createdAt: 'desc' },
+        },
+        trainerAssignments: {
+          where: { active: true },
+          include: {
+            trainer: { select: { id: true, name: true, email: true } },
+          },
         },
       },
       orderBy: { createdAt: 'desc' },
+    },
+  };
+
+  if (isGroupSort) {
+    const allUsers = await prisma.user.findMany({
+      where,
+      include: userInclude,
+      orderBy: { createdAt: 'desc' },
+    });
+    const mapped = allUsers.map(userDto);
+    const factor = sortDir === 'desc' ? -1 : 1;
+    mapped.sort((a, b) => {
+      const aGroup = a.teams?.[0]?.name || '';
+      const bGroup = b.teams?.[0]?.name || '';
+      if (!aGroup && !bGroup) return (a.name || '').localeCompare(b.name || '');
+      if (!aGroup) return 1; // keep ungrouped users at the bottom
+      if (!bGroup) return -1;
+      const cmp = aGroup.localeCompare(bGroup) * factor;
+      if (cmp !== 0) return cmp;
+      if (a.isTeamLeader !== b.isTeamLeader) return a.isTeamLeader ? -1 : 1;
+      return (a.name || '').localeCompare(b.name || '');
+    });
+    const paged = mapped.slice(skip, skip + limit);
+    return ok(res, paginatedResponse(paged, mapped.length, page, limit));
+  }
+
+  const [total, users] = await Promise.all([
+    prisma.user.count({ where }),
+    prisma.user.findMany({
+      where,
+      include: userInclude,
+      orderBy,
       skip,
       take: limit,
     }),
@@ -1587,6 +1698,8 @@ const listAdminTeams = asyncHandler(async (req, res) => {
   const rows = teams.map((t) => ({
     _id: t.id,
     name: t.name,
+    college: t.college || null,
+    targetSize: t.targetSize || null,
     status: t.status,
     leader: t.leader ? { _id: t.leader.id, name: t.leader.name, email: t.leader.email } : null,
     membersCount: t.members.length,

@@ -8,6 +8,7 @@ const router = Router();
 router.get('/enrollments/:id/tasks', authenticate, authorize(ROLES.STUDENT), tasksController.listEnrollmentTasks);
 router.get('/tasks/:id/content', authenticate, tasksController.getTaskContent);
 router.post('/tasks/:id/start', authenticate, authorize(ROLES.STUDENT), tasksController.startTask);
+router.patch('/tasks/:id/assign', authenticate, authorize(ROLES.STUDENT, ROLES.ADMIN), tasksController.assignTask);
 router.post(
   '/tasks/:id/submissions',
   authenticate,
