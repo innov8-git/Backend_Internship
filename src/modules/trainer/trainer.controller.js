@@ -548,7 +548,7 @@ async function buildTrainerAssignmentsReport(trainerId, search = null) {
         include: {
           user: true,
           plan: { include: { designation: true, domain: true } },
-          project: true,
+          project: { select: { id: true, title: true } },
           taskProgress: {
             include: {
               submissions: {
@@ -565,7 +565,7 @@ async function buildTrainerAssignmentsReport(trainerId, search = null) {
           members: { include: { user: true } },
           enrollments: {
             where: { status: { not: ENROLLMENT_STATUS.CANCELLED } },
-            include: { project: true },
+            include: { project: { select: { id: true, title: true } } },
             take: 1,
           },
         },
@@ -725,13 +725,13 @@ const getTrainerSubmissions = asyncHandler(async (req, res) => {
         submittedBy: { select: { id: true, name: true, email: true } },
         taskProgress: {
           include: {
-            task: true,
+            task: { select: { id: true, title: true, sequence: true, dayNumber: true } },
             enrollment: {
               include: {
                 user: { select: { id: true, name: true, email: true } },
                 team: { select: { id: true, name: true } },
                 plan: { include: { designation: true, domain: true } },
-                project: true,
+                project: { select: { id: true, title: true } },
               },
             },
           },
@@ -795,7 +795,7 @@ const getTrainerSubmissionById = asyncHandler(async (req, res) => {
               user: { select: { id: true, name: true, email: true } },
               team: { select: { id: true, name: true, repoUrl: true } },
               plan: { include: { designation: true, domain: true } },
-              project: true,
+              project: { select: { id: true, title: true } },
             },
           },
         },

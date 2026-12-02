@@ -1,6 +1,6 @@
 'use strict';
 
-const { asyncHandler, created, ok, ApiError } = require('../../utils');
+const { asyncHandler, created } = require('../../utils');
 const logger = require('../../libs/logger');
 const { paymentService } = require('./services/payment.service');
 const { webhookService } = require('./services/webhook.service');

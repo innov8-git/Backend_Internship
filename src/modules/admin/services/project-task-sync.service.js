@@ -251,7 +251,27 @@ async function ensureProjectScheduleTemplate({
     });
   }
 
-  // Reconcile TaskDefinitions in place by dayNumber (or sequence fallback)
+  const taskDefinitions = await reconcileTaskDefinitions(template, tasks, starterRepoUrl, actorId);
+  return { template, taskDefinitions };
+}
+
+const SYNC_BATCH_SIZE = 20;
+
+async function runInBatches(items, worker, batchSize = SYNC_BATCH_SIZE) {
+  const results = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const chunk = items.slice(i, i + batchSize);
+    const chunkResults = await Promise.all(chunk.map((item, offset) => worker(item, i + offset)));
+    results.push(...chunkResults);
+  }
+  return results;
+}
+
+/**
+ * Reconcile TaskDefinitions in place by dayNumber (or sequence fallback).
+ * Uses chunked parallel updates when all tasks already exist, preserving IDs and prerequisites.
+ */
+async function reconcileTaskDefinitions(template, tasks, starterRepoUrl, actorId) {
   const existingByDay = new Map();
   const existingBySeq = new Map();
   for (const def of template.taskDefinitions || []) {
@@ -259,12 +279,40 @@ async function ensureProjectScheduleTemplate({
     existingBySeq.set(def.sequence, def);
   }
 
+  const matchedTasks = tasks.map(
+    (task) => existingByDay.get(task.dayNumber) || existingBySeq.get(task.sequence) || null,
+  );
+  const allMatched = matchedTasks.every(Boolean);
+
+  if (allMatched) {
+    return runInBatches(tasks, (task, idx) => {
+      const matched = matchedTasks[idx];
+      const prereqIds = idx > 0 ? [matchedTasks[idx - 1].id] : [];
+      return prisma.taskDefinition.update({
+        where: { id: matched.id },
+        data: {
+          sequence: task.sequence,
+          dayNumber: task.dayNumber,
+          title: task.title,
+          problemStatement: task.problemStatement,
+          expectedOutcome: task.expectedOutcome,
+          acceptanceCriteria: task.acceptanceCriteria,
+          starterRepoUrl,
+          estimatedHours: task.estimatedHours,
+          requiresTrainerReview: true,
+          prerequisiteTaskIds: prereqIds,
+        },
+      });
+    });
+  }
+
   const syncedDefs = [];
   let prevTaskId = null;
 
-  for (const task of tasks) {
+  for (let i = 0; i < tasks.length; i += 1) {
+    const task = tasks[i];
+    const matched = matchedTasks[i];
     const prereqIds = prevTaskId ? [prevTaskId] : [];
-    const matched = existingByDay.get(task.dayNumber) || existingBySeq.get(task.sequence);
 
     let saved;
     if (matched) {
@@ -307,7 +355,7 @@ async function ensureProjectScheduleTemplate({
     prevTaskId = saved.id;
   }
 
-  return { template, taskDefinitions: syncedDefs };
+  return syncedDefs;
 }
 
 /**
@@ -315,7 +363,11 @@ async function ensureProjectScheduleTemplate({
  * Safely preserves any TaskProgress rows that already have submissions or active progress,
  * while removing untouched LOCKED/AVAILABLE rows from superseded templates.
  */
-async function syncProjectTasksToEnrollment(enrollmentId, project, { actorId = null, track = null } = {}) {
+async function syncProjectTasksToEnrollment(
+  enrollmentId,
+  project,
+  { actorId = null, track = null, templateCache = null } = {},
+) {
   const enrollment = await prisma.enrollment.findUnique({
     where: { id: enrollmentId },
     include: {
@@ -328,15 +380,21 @@ async function syncProjectTasksToEnrollment(enrollmentId, project, { actorId = n
 
   const resolvedTrack = normalizeTrack(track || enrollment.track);
   const durationMonths = enrollment.plan.durationMonths || 2;
+  const cacheKey = `${enrollment.plan.designationId}:${enrollment.plan.domainId}:${durationMonths}:${resolvedTrack}`;
 
-  const { template, taskDefinitions } = await ensureProjectScheduleTemplate({
-    project,
-    designationId: enrollment.plan.designationId,
-    domainId: enrollment.plan.domainId,
-    durationMonths,
-    track: resolvedTrack,
-    actorId,
-  });
+  let templateResult = templateCache?.get(cacheKey);
+  if (!templateResult) {
+    templateResult = await ensureProjectScheduleTemplate({
+      project,
+      designationId: enrollment.plan.designationId,
+      domainId: enrollment.plan.domainId,
+      durationMonths,
+      track: resolvedTrack,
+      actorId,
+    });
+    templateCache?.set(cacheKey, templateResult);
+  }
+  const { template, taskDefinitions } = templateResult;
 
   // Link template (and project/track for team peers) on the enrollment(s)
   if (enrollment.teamId) {
@@ -399,29 +457,38 @@ async function syncProjectTasksToEnrollment(enrollmentId, project, { actorId = n
     remainingProgress.filter((p) => p.status === TASK_STATUS.APPROVED).map((p) => p.taskId),
   );
 
+  const toCreate = [];
+  const toUnlockIds = [];
+
   for (const def of taskDefinitions) {
     const prereqs = Array.isArray(def.prerequisiteTaskIds) ? def.prerequisiteTaskIds : [];
     const prereqsSatisfied = prereqs.length === 0 || prereqs.every((pid) => approvedTaskIds.has(pid));
     const existing = byTaskId.get(def.id);
 
     if (!existing) {
-      await prisma.taskProgress.create({
-        data: {
-          enrollmentId: enrollment.id,
-          teamId: enrollment.teamId || null,
-          taskId: def.id,
-          status:
-            !enrollment.teamId && prereqsSatisfied
-              ? TASK_STATUS.AVAILABLE
-              : TASK_STATUS.LOCKED,
-        },
+      toCreate.push({
+        enrollmentId: enrollment.id,
+        teamId: enrollment.teamId || null,
+        taskId: def.id,
+        status:
+          !enrollment.teamId && prereqsSatisfied
+            ? TASK_STATUS.AVAILABLE
+            : TASK_STATUS.LOCKED,
       });
     } else if (!enrollment.teamId && existing.status === TASK_STATUS.LOCKED && prereqsSatisfied) {
-      await prisma.taskProgress.update({
-        where: { id: existing.id },
-        data: { status: TASK_STATUS.AVAILABLE },
-      });
+      toUnlockIds.push(existing.id);
     }
+  }
+
+  if (toCreate.length > 0) {
+    await runInBatches(toCreate, (data) => prisma.taskProgress.create({ data }));
+  }
+
+  if (toUnlockIds.length > 0) {
+    await prisma.taskProgress.updateMany({
+      where: { id: { in: toUnlockIds } },
+      data: { status: TASK_STATUS.AVAILABLE },
+    });
   }
 
   // Unlock initial parallel tasks for ACTIVE teams via single source of truth
@@ -456,15 +523,21 @@ async function syncProjectTasksToAssignedEnrollments(projectId, actorId = null) 
     select: { id: true, teamId: true, track: true },
   });
 
-  // Deduplicate by teamId so team enrollments are synced once per team
+  // Deduplicate by teamId so team enrollments are synced once per team,
+  // and reuse ScheduleTemplate/TaskDefinition reconciliation per (designation, domain, duration, track).
   const seenTeams = new Set();
+  const templateCache = new Map();
   let synced = 0;
   for (const e of assignedEnrollments) {
     if (e.teamId) {
       if (seenTeams.has(e.teamId)) continue;
       seenTeams.add(e.teamId);
     }
-    await syncProjectTasksToEnrollment(e.id, project, { actorId, track: e.track });
+    await syncProjectTasksToEnrollment(e.id, project, {
+      actorId,
+      track: e.track,
+      templateCache,
+    });
     synced += 1;
   }
 

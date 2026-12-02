@@ -23,7 +23,30 @@ const {
 const { sendProjectAssignedEmail } = require('../../libs/email');
 const logger = require('../../libs/logger');
 
-function projectDto(project) {
+const PROJECT_LIST_SELECT = {
+  id: true,
+  title: true,
+  slug: true,
+  domainId: true,
+  domain: true,
+  designationId: true,
+  designation: true,
+  starterRepoUrl: true,
+  appStarterRepoUrl: true,
+  technologies: true,
+  webTechStack: true,
+  webDeliverables: true,
+  appTechStack: true,
+  appDeliverables: true,
+  durationsSupported: true,
+  isDefault: true,
+  status: true,
+  description: true,
+  createdAt: true,
+  updatedAt: true,
+};
+
+function projectDto(project, { includeTemplates = true } = {}) {
   if (!project) return null;
   return {
     id: project.id,
@@ -59,7 +82,7 @@ function projectDto(project) {
     isDefault: Boolean(project.isDefault),
     status: project.status || PUBLISH_STATUS.PUBLISHED,
     description: project.description || '',
-    taskTemplates: project.taskTemplates || null,
+    ...(includeTemplates && { taskTemplates: project.taskTemplates || null }),
     createdAt: project.createdAt,
     updatedAt: project.updatedAt,
   };
@@ -117,7 +140,7 @@ function assignmentDto(enrollment) {
     track: enrollment.track || 'web',
     enrollmentStatus: enrollment.status,
     projectId: enrollment.projectId || null,
-    project: enrollment.project ? projectDto(enrollment.project) : null,
+    project: enrollment.project ? projectDto(enrollment.project, { includeTemplates: false }) : null,
     assignedAt: enrollment.projectAssignedAt || null,
     createdAt: enrollment.createdAt,
   };
@@ -155,17 +178,14 @@ const listAdminProjects = asyncHandler(async (req, res) => {
     prisma.project.count({ where }),
     prisma.project.findMany({
       where,
-      include: {
-        domain: true,
-        designation: true,
-      },
+      select: PROJECT_LIST_SELECT,
       orderBy: { [field]: order },
       skip,
       take: limit,
     }),
   ]);
 
-  ok(res, paginatedResponse(items.map(projectDto), total, page, limit));
+  ok(res, paginatedResponse(items.map((item) => projectDto(item, { includeTemplates: false })), total, page, limit));
 });
 
 /**
@@ -405,14 +425,6 @@ const updateProject = asyncHandler(async (req, res) => {
     },
   });
 
-  if (taskTemplates !== undefined) {
-    try {
-      await syncProjectTasksToAssignedEnrollments(updated.id, req.user.id);
-    } catch (err) {
-      logger.warn(`[AdminProjects] Failed to sync updated tasks for project ${updated.id}: ${err.message}`);
-    }
-  }
-
   await addAudit({
     actorId: req.user.id,
     action: 'PROJECT_UPDATED',
@@ -424,6 +436,17 @@ const updateProject = asyncHandler(async (req, res) => {
   });
 
   ok(res, projectDto(updated));
+
+  if (taskTemplates !== undefined) {
+    const actorId = req.user.id;
+    setImmediate(() => {
+      syncProjectTasksToAssignedEnrollments(updated.id, actorId).catch((err) => {
+        logger.warn(
+          `[AdminProjects] Failed to sync updated tasks for project ${updated.id}: ${err.message}`,
+        );
+      });
+    });
+  }
 });
 
 /**
@@ -543,10 +566,7 @@ const listProjectAssignments = asyncHandler(async (req, res) => {
         },
       },
       project: {
-        include: {
-          domain: true,
-          designation: true,
-        },
+        select: PROJECT_LIST_SELECT,
       },
     },
     orderBy: { createdAt: 'desc' },

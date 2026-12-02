@@ -127,6 +127,7 @@ const { invalidateAuthUserCache } = require('../../src/common/guards');
 const {
   extractProjectTasks,
   syncProjectTasksToEnrollment,
+  syncProjectTasksToAssignedEnrollments,
 } = require('../../src/modules/admin/services/project-task-sync.service');
 const { addAudit } = require('../../src/modules/audit-log/audit-log.service');
 const emailLib = require('../../src/libs/email');
@@ -300,6 +301,86 @@ describe('Cross-role Student / Trainer / Admin task & review flows', () => {
           }),
         }),
       );
+    });
+
+    test('syncProjectTasksToAssignedEnrollments deduplicates template sync and preserves existing progress', async () => {
+      const project = {
+        id: 'proj-1',
+        title: 'FinTech Ledger',
+        domainId: 'dom-1',
+        designationId: 'desig-1',
+        domain: { name: 'FinTech' },
+        designation: { name: 'Java Developer' },
+        taskTemplates: {
+          web: {
+            1: [
+              { dayNumber: 1, title: 'Setup', problemStatement: 'Init' },
+              { dayNumber: 2, title: 'API', problemStatement: 'Build' },
+            ],
+          },
+        },
+      };
+
+      mockPrisma.project.findUnique.mockResolvedValueOnce(project);
+      mockPrisma.enrollment.findMany.mockResolvedValueOnce([
+        { id: 'enr-1', teamId: null, track: 'web' },
+        { id: 'enr-2', teamId: null, track: 'web' },
+      ]);
+
+      mockPrisma.enrollment.findUnique
+        .mockResolvedValueOnce({
+          id: 'enr-1',
+          track: 'web',
+          plan: { designationId: 'desig-1', domainId: 'dom-1', durationMonths: 1 },
+        })
+        .mockResolvedValueOnce({
+          id: 'enr-2',
+          track: 'web',
+          plan: { designationId: 'desig-1', domainId: 'dom-1', durationMonths: 1 },
+        });
+
+      mockPrisma.scheduleTemplate.findFirst.mockResolvedValueOnce({
+        id: 'sched-1',
+        version: 1,
+        taskDefinitions: [
+          { id: 'td-1', dayNumber: 1, sequence: 1, prerequisiteTaskIds: [] },
+          { id: 'td-2', dayNumber: 2, sequence: 2, prerequisiteTaskIds: ['td-1'] },
+        ],
+      });
+      mockPrisma.scheduleTemplate.update.mockResolvedValueOnce({
+        id: 'sched-1',
+        version: 1,
+        taskDefinitions: [
+          { id: 'td-1', dayNumber: 1, sequence: 1, prerequisiteTaskIds: [] },
+          { id: 'td-2', dayNumber: 2, sequence: 2, prerequisiteTaskIds: ['td-1'] },
+        ],
+      });
+      mockPrisma.taskDefinition.update
+        .mockResolvedValueOnce({ id: 'td-1', dayNumber: 1, sequence: 1, prerequisiteTaskIds: [] })
+        .mockResolvedValueOnce({ id: 'td-2', dayNumber: 2, sequence: 2, prerequisiteTaskIds: ['td-1'] });
+      mockPrisma.enrollment.update.mockResolvedValue({});
+
+      // enr-1 already has td-1 APPROVED and td-2 LOCKED -> td-2 unlocks via updateMany; td-1 is preserved
+      mockPrisma.taskProgress.findMany
+        .mockResolvedValueOnce([
+          { id: 'tp-1', taskId: 'td-1', status: 'APPROVED', _count: { submissions: 1 } },
+          { id: 'tp-2', taskId: 'td-2', status: 'LOCKED', _count: { submissions: 0 } },
+        ])
+        .mockResolvedValueOnce([]);
+      mockPrisma.taskProgress.updateMany.mockResolvedValueOnce({ count: 1 });
+      mockPrisma.taskProgress.create.mockResolvedValue({});
+
+      const res = await syncProjectTasksToAssignedEnrollments('proj-1', ADMIN_ID);
+
+      expect(res.syncedEnrollments).toBe(2);
+      // Template & TaskDefinitions reconciled only once across both enrollments
+      expect(mockPrisma.scheduleTemplate.findFirst).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.taskDefinition.update).toHaveBeenCalledTimes(2);
+      expect(mockPrisma.taskProgress.deleteMany).not.toHaveBeenCalled();
+      expect(mockPrisma.taskProgress.updateMany).toHaveBeenCalledWith({
+        where: { id: { in: ['tp-2'] } },
+        data: { status: 'AVAILABLE' },
+      });
     });
   });
 

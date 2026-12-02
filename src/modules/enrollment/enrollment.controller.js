@@ -19,8 +19,6 @@ const {
   TEAM_STATUS,
   MEMBER_STATUS,
 } = require('../../common/constants');
-const { sendPaymentSuccessEmail } = require('../../libs/email');
-const { computeTeamReadiness } = require('../teams/teams.controller');
 const { notifyAdmins } = require('../notifications/services/notifications.service');
 const { syncProjectTasksToEnrollment } = require('../admin/services/project-task-sync.service');
 const { normalizeReferralCode } = require('../admin/services/tpo-code.util');
@@ -34,7 +32,7 @@ const {
 } = require('../settings/platform-settings.service');
 const logger = require('../../libs/logger');
 const { paymentService } = require('../payments/services/payment.service');
-const { enrollmentService, activateEnrollmentEngine } = require('./services/enrollment.service');
+const { activateEnrollmentEngine } = require('./services/enrollment.service');
 
 const QUOTE_TTL_HOURS = 24;
 const GITHUB_URL_PREFIX = 'https://github.com/';
@@ -79,13 +77,30 @@ const submitChangeTrainerRequest = asyncHandler(async (req, res) => {
     include: {
       trainerAssignments: {
         where: { active: true },
+        orderBy: { assignedAt: 'desc' },
         take: 1,
+      },
+      team: {
+        include: {
+          trainerAssignments: {
+            where: { active: true },
+            orderBy: { assignedAt: 'desc' },
+            take: 1,
+          },
+        },
       },
     },
   });
 
   if (!enrollment) {
     throw ApiError.notFound('Enrollment not found or does not belong to you.');
+  }
+
+  if (![ENROLLMENT_STATUS.ACTIVE, ENROLLMENT_STATUS.IN_PROGRESS].includes(enrollment.status)) {
+    throw ApiError.unprocessable(
+      'ENROLLMENT_NOT_ACTIVE',
+      'Trainer change requests can only be submitted for active enrollments.',
+    );
   }
 
   // Check for existing pending request
@@ -100,7 +115,10 @@ const submitChangeTrainerRequest = asyncHandler(async (req, res) => {
     );
   }
 
-  const currentTrainerId = enrollment.trainerAssignments?.[0]?.trainerId || null;
+  const currentTrainerId =
+    enrollment.trainerAssignments?.[0]?.trainerId ||
+    enrollment.team?.trainerAssignments?.[0]?.trainerId ||
+    null;
 
   const changeRequest = await prisma.trainerChangeRequest.create({
     data: {
@@ -234,7 +252,7 @@ function termsAcceptanceDto(acceptance) {
   };
 }
 
-function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, certificate) {
+function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, certificate, offerLetter) {
   if (!enrollment) return null;
 
   const mentor = buildMentorDto(enrollment);
@@ -303,6 +321,14 @@ function enrollmentDto(enrollment, latestPayment, team, plan, progressCount, cer
     projectId: enrollment.projectId || null,
     project: enrollment.project ? projectSummaryDto(enrollment.project) : null,
     projectAssignedAt: enrollment.projectAssignedAt || null,
+    offerLetter: offerLetter
+      ? {
+          id: offerLetter.id,
+          status: offerLetter.status,
+          emailStatus: offerLetter.emailStatus,
+          sentAt: offerLetter.sentAt,
+        }
+      : null,
     createdAt: enrollment.createdAt,
     activatedAt: enrollment.activatedAt || null,
     completedAt: enrollment.completedAt || null,
@@ -713,6 +739,7 @@ const listMyEnrollments = asyncHandler(async (req, res) => {
       },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       certificate: true,
+      offerLetter: true,
       taskProgress: true,
       trainerAssignments: {
         where: { active: true },
@@ -749,7 +776,7 @@ const listMyEnrollments = asyncHandler(async (req, res) => {
       approved: scopeProgress.filter((p) => p.status === TASK_STATUS.APPROVED).length,
       total: scopeProgress.length,
     };
-    return enrollmentDto(e, latestPayment, e.team, e.plan, progressCount, e.certificate);
+    return enrollmentDto(e, latestPayment, e.team, e.plan, progressCount, e.certificate, e.offerLetter);
   });
 
   ok(res, paginatedResponse(items, total, page, limit));
@@ -778,6 +805,7 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
       },
       payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       certificate: true,
+      offerLetter: true,
       taskProgress: true,
       trainerAssignments: {
         where: { active: true },
@@ -807,7 +835,7 @@ const getEnrollmentById = asyncHandler(async (req, res) => {
     total: scopeProgress.length,
   };
 
-  ok(res, enrollmentDto(enrollment, latestPayment, enrollment.team, enrollment.plan, progressCount, enrollment.certificate));
+  ok(res, enrollmentDto(enrollment, latestPayment, enrollment.team, enrollment.plan, progressCount, enrollment.certificate, enrollment.offerLetter));
 });
 
 // ─── Payment Handlers ────────────────────────────────────────────────────────
@@ -1252,8 +1280,31 @@ const prepareModalCheckoutData = async (body, authUser) => {
   };
 };
 
+async function ensureTermsAcceptedForEnrollment(db, userId, enrollmentId, latestTerms) {
+  if (!latestTerms) return;
+  const existing = await db.termsAcceptance.findFirst({
+    where: {
+      enrollmentId,
+      termsVersion: latestTerms.version,
+    },
+  });
+  if (!existing) {
+    await db.termsAcceptance.create({
+      data: {
+        userId,
+        enrollmentId,
+        termsVersion: latestTerms.version,
+      },
+    });
+  }
+}
+
 const initiateHdfcCheckout = asyncHandler(async (req, res) => {
   const { enrollmentId } = req.body;
+  const latestTerms = await prisma.termsVersion.findFirst({
+    orderBy: { version: 'desc' },
+  });
+
   if (enrollmentId) {
     const existingEnrollment = await prisma.enrollment.findFirst({
       where: {
@@ -1267,6 +1318,14 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
     });
 
     if (existingEnrollment) {
+      await ensureTermsAcceptedForEnrollment(prisma, req.user.id, existingEnrollment.id, latestTerms);
+      if (latestTerms && !existingEnrollment.termsAcceptedVersion) {
+        await prisma.enrollment.update({
+          where: { id: existingEnrollment.id },
+          data: { termsAcceptedVersion: latestTerms.version },
+        });
+      }
+
       const orderResult = await paymentService.createOrder({
         enrollmentId: existingEnrollment.id,
         user: req.user,
@@ -1288,48 +1347,44 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
     amount,
     normalizedTrack,
     referredTpo,
+    designationName: resolvedDesignation,
+    companyName: resolvedCompanyName,
+    internshipId: resolvedInternshipId,
   } = await prepareModalCheckoutData(req.body, req.user);
 
   const { frontendGithubUrl, backendGithubUrl } = extractGithubRepos(req.body);
-  const latestTerms = await prisma.termsVersion.findFirst({
-    orderBy: { version: 'desc' },
-  });
 
-  const enrollment = await prisma.enrollment.create({
-    data: {
-      userId: user.id,
-      planId: plan.id,
-      projectId: project ? project.id : null,
-      track: normalizedTrack,
-      status: ENROLLMENT_STATUS.PENDING_PAYMENT,
-      paymentStatus: PAYMENT_STATUS.CREATED,
-      termsAcceptedVersion: latestTerms ? latestTerms.version : null,
-      projectAssignedAt: project ? new Date() : null,
-      priceSnapshot: {
-        amount,
-        basePrice: resolvedQuote?.basePrice ? resolvedQuote.basePrice * 100 : amount,
-        discountPercent: resolvedQuote?.concessionPercent || 0,
-        currency: 'INR',
-        discount: resolvedQuote?.discountAmount ? resolvedQuote.discountAmount * 100 : 0,
-        payableAmount: amount,
-        ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
-        ...(backendGithubUrl ? { backendGithubUrl } : {}),
-        ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
-      },
-    },
-  });
-
-  if (latestTerms) {
-    await prisma.termsAcceptance.create({
+  const enrollment = await prisma.$transaction(async (tx) => {
+    const createdEnrollment = await tx.enrollment.create({
       data: {
         userId: user.id,
-        enrollmentId: enrollment.id,
-        termsVersion: latestTerms.version,
-        ipAddress: req.ip || null,
-        userAgent: req.get('user-agent') || null,
+        planId: plan.id,
+        projectId: project ? project.id : null,
+        track: normalizedTrack,
+        status: ENROLLMENT_STATUS.PENDING_PAYMENT,
+        paymentStatus: PAYMENT_STATUS.CREATED,
+        termsAcceptedVersion: latestTerms ? latestTerms.version : null,
+        projectAssignedAt: project ? new Date() : null,
+        priceSnapshot: {
+          amount,
+          basePrice: resolvedQuote?.basePrice ? resolvedQuote.basePrice * 100 : amount,
+          discountPercent: resolvedQuote?.concessionPercent || 0,
+          currency: 'INR',
+          discount: resolvedQuote?.discountAmount ? resolvedQuote.discountAmount * 100 : 0,
+          payableAmount: amount,
+          designationName: resolvedDesignation || null,
+          companyName: resolvedCompanyName || null,
+          internshipId: resolvedInternshipId || null,
+          ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
+          ...(backendGithubUrl ? { backendGithubUrl } : {}),
+          ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
+        },
       },
     });
-  }
+
+    await ensureTermsAcceptedForEnrollment(tx, user.id, createdEnrollment.id, latestTerms);
+    return createdEnrollment;
+  });
 
   const orderResult = await paymentService.createOrder({
     enrollmentId: enrollment.id,
@@ -1443,6 +1498,20 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
     domainName: domain?.name,
     projectTitle: project?.title,
   });
+
+  // Auto-create offer letter record with PENDING status
+  try {
+    await prisma.offerLetter.create({
+      data: {
+        enrollmentId: enrollment.id,
+        userId: user.id,
+        status: 'PENDING',
+      },
+    });
+  } catch (offerErr) {
+    logger.warn(`[DemoCheckout] Failed to create offer letter for enrollment ${enrollment.id}: ${offerErr.message}`);
+  }
+
   created(res, {
     success: true,
     enrollmentId: enrollment.id,

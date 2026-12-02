@@ -5,6 +5,7 @@ const adminProjectsController = require('./admin-projects.controller');
 const adminQuestionsController = require('./admin-questions.controller');
 const adminTpoController = require('./admin-tpo.controller');
 const adminChangeRequestsController = require('./admin-change-requests.controller');
+const adminOfferLettersController = require('./admin-offer-letters.controller');
 const internshipsController = require('../internships/internships.controller');
 const { validateInternshipPayload } = require('../internships/internships.validator');
 const trainerApplicationsController = require('../trainer-applications/trainer-applications.controller');
@@ -110,6 +111,10 @@ router.post('/payments/:id/refund', adminController.refundAdminPayment);
 // ─── Certificates ────────────────────────────────────────────────────────────
 router.get('/certificates', adminController.listAdminCertificates);
 router.post('/certificates/:id/resend', adminController.resendCertificateEmail);
+
+// ─── Offer Letters ───────────────────────────────────────────────────────────
+router.get('/offer-letters', adminOfferLettersController.listOfferLetters);
+router.post('/offer-letters/:enrollmentId/send', adminOfferLettersController.sendOfferLetter);
 
 // ─── Audit Logs ──────────────────────────────────────────────────────────────
 router.get('/audit-logs', adminController.listAdminAuditLogs);

@@ -151,6 +151,11 @@ enum ChangeRequestStatus {
   REJECTED
 }
 
+enum OfferLetterStatus {
+  PENDING
+  SENT
+}
+
 // ─── Models ──────────────────────────────────────────────────────────────────
 
 model User {
@@ -215,6 +220,8 @@ model User {
   notifications               Notification[]
   trainerChangeRequestsAsStudent TrainerChangeRequest[] @relation("ChangeRequestStudent")
   trainerChangeRequestsResolved  TrainerChangeRequest[] @relation("ChangeRequestResolver")
+  offerLetters                   OfferLetter[]          @relation("OfferLetterStudent")
+  sentOfferLetters               OfferLetter[]          @relation("OfferLetterSender")
 
   @@index([status])
   @@index([createdAt])
@@ -497,6 +504,7 @@ model Enrollment {
   trainerChangeRequests TrainerChangeRequest[]
   sopAccessLogs      SopAccessLog[]
   certificate        Certificate?      @relation("EnrollmentCertificate")
+  offerLetter        OfferLetter?      @relation("EnrollmentOfferLetter")
   tpoEarning         TpoEarning?
 
   @@index([userId])
@@ -778,6 +786,27 @@ model Certificate {
 
   @@index([userId])
   @@map("certificates")
+}
+
+model OfferLetter {
+  id           String            @id @default(uuid())
+  enrollmentId String            @unique
+  userId       String
+  status       OfferLetterStatus @default(PENDING)
+  emailStatus  EmailStatus       @default(PENDING)
+  sentAt       DateTime?
+  sentById     String?
+  notes        String?           @db.Text
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  user       User       @relation("OfferLetterStudent", fields: [userId], references: [id])
+  sentBy     User?      @relation("OfferLetterSender", fields: [sentById], references: [id])
+  enrollment Enrollment @relation("EnrollmentOfferLetter", fields: [enrollmentId], references: [id])
+
+  @@index([userId])
+  @@index([status])
+  @@map("offer_letters")
 }
 
 model EmailJob {
