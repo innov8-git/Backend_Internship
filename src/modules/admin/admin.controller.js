@@ -1022,9 +1022,14 @@ const listAdminEnrollments = asyncHandler(async (req, res) => {
       include: {
         user: true,
         team: true,
+        project: { select: { id: true, title: true } },
         plan: { include: { designation: true, domain: true } },
         payments: { orderBy: { createdAt: 'desc' }, take: 1 },
-        trainerAssignments: { where: { active: true }, take: 1, select: { id: true, trainerId: true } },
+        trainerAssignments: {
+          where: { active: true },
+          take: 1,
+          include: { trainer: { select: { id: true, name: true, email: true } } },
+        },
         taskProgress: true,
       },
       orderBy: { createdAt: 'desc' },
@@ -1060,7 +1065,22 @@ const listAdminEnrollments = asyncHandler(async (req, res) => {
         domain: e.plan.domain ? { _id: e.plan.domain.id, name: e.plan.domain.name } : null,
       },
       status: e.status,
+      track: e.track || 'web',
+      projectId: e.projectId || null,
+      project: e.project ? { _id: e.project.id, title: e.project.title } : null,
       hasTrainer: (e.trainerAssignments?.length ?? 0) > 0,
+      assignedTrainer: e.trainerAssignments?.[0]?.trainer
+        ? {
+            assigned: true,
+            assignmentId: e.trainerAssignments[0].id,
+            trainerId: e.trainerAssignments[0].trainerId,
+            trainer: {
+              _id: e.trainerAssignments[0].trainer.id,
+              name: e.trainerAssignments[0].trainer.name,
+              email: e.trainerAssignments[0].trainer.email,
+            },
+          }
+        : { assigned: false, trainer: null },
       paymentStatus: latestPayment?.status || null,
       priceSnapshot: e.priceSnapshot,
       progress: {
@@ -1746,6 +1766,7 @@ const listTrainerAssignments = asyncHandler(async (req, res) => {
         enrollment: {
           include: {
             user: { select: { id: true, name: true, email: true } },
+            project: { select: { id: true, title: true } },
             plan: { include: { designation: true, domain: true } },
           },
         },
@@ -1772,6 +1793,10 @@ const listTrainerAssignments = asyncHandler(async (req, res) => {
     enrollment: a.enrollment
       ? {
           _id: a.enrollment.id,
+          track: a.enrollment.track || 'web',
+          project: a.enrollment.project
+            ? { _id: a.enrollment.project.id, title: a.enrollment.project.title }
+            : null,
           student: a.enrollment.user ? { _id: a.enrollment.user.id, name: a.enrollment.user.name, email: a.enrollment.user.email } : null,
           plan: a.enrollment.plan
             ? {
@@ -2033,19 +2058,47 @@ const listTrainerAssignmentsForTrainer = asyncHandler(async (req, res) => {
   const assignments = await prisma.trainerAssignment.findMany({
     where: { trainerId, active: true },
     include: {
-      enrollment: { include: { user: { select: { id: true, name: true, email: true } } } },
-      team: { select: { id: true, name: true } },
+      enrollment: {
+        include: {
+          user: { select: { id: true, name: true, email: true } },
+          project: { select: { id: true, title: true } },
+          plan: { include: { designation: true, domain: true } },
+        },
+      },
+      team: {
+        select: {
+          id: true,
+          name: true,
+          plan: { include: { designation: true, domain: true } },
+        },
+      },
     },
     orderBy: { assignedAt: 'desc' },
   });
 
   const items = assignments.map((a) => {
-    const student = a.enrollment?.user;
+    const e = a.enrollment;
+    const student = e?.user;
+    const plan = e?.plan || a.team?.plan || null;
     return {
       _id: a.id,
       enrollmentId: a.enrollmentId ?? null,
       teamId: a.teamId ?? null,
       student: student ? { _id: student.id, name: student.name, email: student.email } : null,
+      project: e?.project ? { _id: e.project.id, title: e.project.title } : null,
+      track: e?.track || 'web',
+      plan: plan
+        ? {
+            durationMonths: plan.durationMonths,
+            domain: plan.domain ? { _id: plan.domain.id, name: plan.domain.name } : null,
+            designation: plan.designation
+              ? {
+                  _id: plan.designation.id,
+                  name: e?.priceSnapshot?.designationName || plan.designation.name,
+                }
+              : null,
+          }
+        : null,
       teamName: a.team?.name ?? null,
       assignedAt: a.assignedAt,
     };
@@ -2125,7 +2178,7 @@ const removeTrainerAssignmentForTrainer = asyncHandler(async (req, res) => {
  */
 const updateStudentTrainer = asyncHandler(async (req, res) => {
   const studentId = req.params.id;
-  const { trainerId, unassign } = req.body || {};
+  const { trainerId, enrollmentId, unassign } = req.body || {};
   const isUnassign = unassign === true || unassign === 'true';
 
   if (!isUnassign && !trainerId) {
@@ -2142,9 +2195,24 @@ const updateStudentTrainer = asyncHandler(async (req, res) => {
   });
   const enrollmentIds = enrollments.map((e) => e.id);
 
+  let targetEnrollment = null;
+  if (enrollmentId) {
+    targetEnrollment = enrollments.find((e) => e.id === String(enrollmentId)) || null;
+    if (!targetEnrollment) {
+      throw ApiError.notFound('Enrollment');
+    }
+    if (targetEnrollment.status === ENROLLMENT_STATUS.CANCELLED) {
+      throw ApiError.unprocessable(
+        'CANCELLED_ENROLLMENT',
+        'Cannot assign a trainer to a cancelled enrollment.',
+      );
+    }
+  }
+
   if (isUnassign) {
+    const targetIds = targetEnrollment ? [targetEnrollment.id] : enrollmentIds;
     const { count } = await prisma.trainerAssignment.updateMany({
-      where: { active: true, enrollmentId: { in: enrollmentIds } },
+      where: { active: true, enrollmentId: { in: targetIds } },
       data: { active: false, unassignedAt: new Date() },
     });
     if (count > 0) {
@@ -2153,7 +2221,7 @@ const updateStudentTrainer = asyncHandler(async (req, res) => {
         action: 'TRAINER_UNASSIGNED',
         entityType: 'User',
         entityId: studentId,
-        before: { enrollmentIds },
+        before: { enrollmentIds: targetIds },
         ip: req.ip,
       });
     }
@@ -2162,6 +2230,7 @@ const updateStudentTrainer = asyncHandler(async (req, res) => {
 
   const preferred = [ENROLLMENT_STATUS.IN_PROGRESS, ENROLLMENT_STATUS.ACTIVE];
   const current =
+    targetEnrollment ||
     enrollments.find((e) => preferred.includes(e.status)) ||
     enrollments.find((e) => e.status !== ENROLLMENT_STATUS.CANCELLED);
   if (!current) {
@@ -2171,12 +2240,7 @@ const updateStudentTrainer = asyncHandler(async (req, res) => {
     );
   }
 
-  // Close assignments on the student's other enrollments; the helper closes the current one.
-  await prisma.trainerAssignment.updateMany({
-    where: { active: true, enrollmentId: { in: enrollmentIds.filter((id) => id !== current.id) } },
-    data: { active: false, unassignedAt: new Date() },
-  });
-
+  // Assign per-enrollment so other projects/internships keep their own separate mentors.
   const assignment = await assignTrainerToTarget({
     trainerId,
     enrollmentId: current.id,
