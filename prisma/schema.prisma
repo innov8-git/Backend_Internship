@@ -800,9 +800,9 @@ model OfferLetter {
   createdAt    DateTime          @default(now())
   updatedAt    DateTime          @updatedAt
 
-  user       User       @relation("OfferLetterStudent", fields: [userId], references: [id])
-  sentBy     User?      @relation("OfferLetterSender", fields: [sentById], references: [id])
-  enrollment Enrollment @relation("EnrollmentOfferLetter", fields: [enrollmentId], references: [id])
+  user       User       @relation("OfferLetterStudent", fields: [userId], references: [id], onDelete: Cascade)
+  sentBy     User?      @relation("OfferLetterSender", fields: [sentById], references: [id], onDelete: SetNull)
+  enrollment Enrollment @relation("EnrollmentOfferLetter", fields: [enrollmentId], references: [id], onDelete: Cascade)
 
   @@index([userId])
   @@index([status])

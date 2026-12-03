@@ -16,6 +16,7 @@ const mockTx = {
   tpoEarning: { deleteMany: jest.fn() },
   certificate: { deleteMany: jest.fn() },
   termsAcceptance: { deleteMany: jest.fn() },
+  offerLetter: { deleteMany: jest.fn() },
   quote: { deleteMany: jest.fn(), updateMany: jest.fn() },
   assessmentAttempt: { deleteMany: jest.fn() },
   githubConnection: { deleteMany: jest.fn() },
@@ -206,6 +207,11 @@ describe('DELETE /api/v1/admin/users/:id', () => {
       where: { paymentId: { in: ['pay-1'] } },
     });
     expect(mockTx.payment.deleteMany).toHaveBeenCalledTimes(1);
+    expect(mockTx.offerLetter.deleteMany).toHaveBeenCalledWith({
+      where: {
+        OR: [{ userId: TARGET_USER_ID }, { enrollmentId: { in: ['enr-1'] } }],
+      },
+    });
     expect(mockTx.enrollment.deleteMany).toHaveBeenCalledWith({
       where: { userId: TARGET_USER_ID },
     });

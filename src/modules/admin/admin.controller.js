@@ -898,6 +898,12 @@ const deleteUser = asyncHandler(async (req, res) => {
     if (enrollmentIds.length > 0) termsWhereOr.push({ enrollmentId: { in: enrollmentIds } });
     await tx.termsAcceptance.deleteMany({ where: { OR: termsWhereOr } });
 
+    if (tx.offerLetter) {
+      const offerLetterWhereOr = [{ userId: id }];
+      if (enrollmentIds.length > 0) offerLetterWhereOr.push({ enrollmentId: { in: enrollmentIds } });
+      await tx.offerLetter.deleteMany({ where: { OR: offerLetterWhereOr } });
+    }
+
     // 4. Enrollments & Quotes
     await tx.enrollment.deleteMany({ where: { userId: id } });
     if (teamsToDeleteIds.length > 0) {

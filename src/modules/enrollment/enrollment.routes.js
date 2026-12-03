@@ -1,6 +1,6 @@
 const { Router } = require('express');
 const enrollmentController = require('./enrollment.controller');
-const { authenticate, optionalAuth, authorize } = require('../../common/guards');
+const { authenticate, authorize } = require('../../common/guards');
 const { ROLES } = require('../../common/constants');
 
 const router = Router();
@@ -18,8 +18,8 @@ router.patch('/enrollments/:id/repositories', authenticate, authorize(ROLES.STUD
 
 // Payments (mock completion & legacy webhooks, orders are handled by paymentRoutes)
 router.post('/payments/mock/complete', authenticate, enrollmentController.completeMockPayment);
-router.post('/payments/hdfc-checkout', optionalAuth, enrollmentController.initiateHdfcCheckout);
-router.post('/payments/demo-checkout', optionalAuth, enrollmentController.completeDemoCheckout);
+router.post('/payments/hdfc-checkout', authenticate, authorize(ROLES.STUDENT), enrollmentController.initiateHdfcCheckout);
+router.post('/payments/demo-checkout', authenticate, authorize(ROLES.STUDENT), enrollmentController.completeDemoCheckout);
 router.post('/payments/webhooks/:provider', enrollmentController.handlePaymentWebhook);
 
 // Student change-trainer request
