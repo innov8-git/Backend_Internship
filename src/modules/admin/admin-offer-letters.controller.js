@@ -210,7 +210,7 @@ const sendOfferLetter = asyncHandler(async (req, res) => {
     await prisma.auditLog.create({
       data: {
         actorId: req.user.id,
-        action: 'OFFER_LETTER_SENT',
+        action: emailStatus === 'SENT' ? 'OFFER_LETTER_SENT' : 'OFFER_LETTER_SEND_FAILED',
         entityType: 'OfferLetter',
         entityId: updated.id,
         after: {

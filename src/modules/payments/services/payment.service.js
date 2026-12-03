@@ -206,9 +206,9 @@ class PaymentService {
     if (normalizedRefCode && typeof this.prisma.tpo?.findUnique === 'function') {
       const tpo = await this.prisma.tpo.findUnique({
         where: { referralCode: normalizedRefCode },
-        select: { id: true, status: true, referralCode: true, name: true, college: true },
+        select: { id: true, isActive: true, referralCode: true, name: true, college: true },
       });
-      if (!tpo || tpo.status !== 'ACTIVE') {
+      if (!tpo || !tpo.isActive) {
         throw ApiError.validationError([
           {
             field: 'referralCode',

@@ -6,7 +6,6 @@ const {
   created,
   parsePagination,
   paginatedResponse,
-  hashPassword,
 } = require('../../utils');
 const {
   ROLES,
@@ -17,7 +16,6 @@ const {
   PAYMENT_STATUS,
   TASK_STATUS,
   TEAM_STATUS,
-  MEMBER_STATUS,
 } = require('../../common/constants');
 const { notifyAdmins } = require('../notifications/services/notifications.service');
 const { syncProjectTasksToEnrollment } = require('../admin/services/project-task-sync.service');
@@ -979,6 +977,31 @@ const completeMockPayment = asyncHandler(async (req, res) => {
   ok(res, { status: PAYMENT_STATUS.SUCCESS });
 });
 
+async function resolveTpoReferralCode(referralCode) {
+  const normalizedCode = normalizeReferralCode(referralCode);
+  if (!normalizedCode) return null;
+
+  const referredTpo = await prisma.tpo.findUnique({
+    where: { referralCode: normalizedCode },
+    select: {
+      id: true,
+      name: true,
+      college: true,
+      referralCode: true,
+      isActive: true,
+    },
+  });
+  if (!referredTpo || !referredTpo.isActive) {
+    throw ApiError.validationError([
+      {
+        field: 'referralCode',
+        message: 'Invalid or inactive TPO reference code. Please double-check with your TPO.',
+      },
+    ]);
+  }
+  return referredTpo;
+}
+
 const prepareModalCheckoutData = async (body, authUser) => {
   const {
     fullName,
@@ -998,85 +1021,38 @@ const prepareModalCheckoutData = async (body, authUser) => {
     designationName,
   } = body;
 
-  if (!email || !String(email).trim()) {
-    throw ApiError.badRequest('EMAIL_REQUIRED', 'Email address is required for checkout.');
+  if (!authUser?.id) {
+    throw ApiError.unauthorized('UNAUTHENTICATED', 'Authentication is required for checkout.');
   }
 
   // Validate optional TPO referral code before creating enrollment or payment
-  let referredTpo = null;
-  const normalizedCode = normalizeReferralCode(referralCode);
-  if (normalizedCode) {
-    referredTpo = await prisma.tpo.findUnique({
-      where: { referralCode: normalizedCode },
-      select: {
-        id: true,
-        name: true,
-        college: true,
-        referralCode: true,
-        isActive: true,
-      },
-    });
-    if (!referredTpo || !referredTpo.isActive) {
-      throw ApiError.validationError([
-        {
-          field: 'referralCode',
-          message: 'Invalid or inactive TPO reference code. Please double-check with your TPO.',
-        },
-      ]);
-    }
+  const referredTpo = await resolveTpoReferralCode(referralCode);
+
+  // 1. Resolve strictly the authenticated user (never match or create accounts by arbitrary email)
+  let user = await prisma.user.findUnique({ where: { id: authUser.id } });
+  if (!user) {
+    throw ApiError.unauthorized('UNAUTHENTICATED', 'Authenticated user account not found.');
+  }
+  if (user.emailVerified === false) {
+    throw ApiError.forbidden('EMAIL_NOT_VERIFIED', 'Verify your email address before checkout.');
   }
 
-  const cleanEmail = String(email).trim().toLowerCase();
+  const cleanEmail = String(email || user.email || '').trim().toLowerCase();
   const cleanName = String(fullName || cleanEmail.split('@')[0] || 'Student').trim();
 
-  // 1. Resolve or create user
-  let user = null;
-  if (authUser?.id) {
-    user = await prisma.user.findUnique({ where: { id: authUser.id } });
+  const updateData = {};
+  if (cleanName && (!user.name || user.name === user.email)) updateData.name = cleanName;
+  if (phone && !user.phone) updateData.phone = String(phone).trim();
+  if (college && !user.college) updateData.college = String(college).trim();
+  if (referredTpo && !user.referredByTpoId) {
+    updateData.referredByTpoId = referredTpo.id;
+    updateData.referralCodeUsed = referredTpo.referralCode;
   }
-  if (!user) {
-    user = await prisma.user.findUnique({ where: { email: cleanEmail } });
-  }
-
-  if (!user) {
-    let studentRole = await prisma.roleModel.findUnique({ where: { name: ROLES.STUDENT } });
-    if (!studentRole) {
-      studentRole = await prisma.roleModel.findFirst({ where: { name: 'STUDENT' } });
-    }
-    const pwdHash = await hashPassword('DemoStudent123!');
-    user = await prisma.user.create({
-      data: {
-        name: cleanName,
-        email: cleanEmail,
-        phone: phone ? String(phone).trim() : null,
-        college: college ? String(college).trim() : null,
-        passwordHash: pwdHash,
-        status: 'ACTIVE',
-        emailVerified: true,
-        referredByTpoId: referredTpo?.id || null,
-        referralCodeUsed: referredTpo?.referralCode || null,
-        ...(studentRole && {
-          userRoles: {
-            create: { roleId: studentRole.id },
-          },
-        }),
-      },
+  if (Object.keys(updateData).length > 0) {
+    user = await prisma.user.update({
+      where: { id: user.id },
+      data: updateData,
     });
-  } else {
-    const updateData = {};
-    if (cleanName && (!user.name || user.name === user.email)) updateData.name = cleanName;
-    if (phone && !user.phone) updateData.phone = String(phone).trim();
-    if (college && !user.college) updateData.college = String(college).trim();
-    if (referredTpo && !user.referredByTpoId) {
-      updateData.referredByTpoId = referredTpo.id;
-      updateData.referralCodeUsed = referredTpo.referralCode;
-    }
-    if (Object.keys(updateData).length > 0) {
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: updateData,
-      });
-    }
   }
 
   // 2. Resolve Domain
@@ -1300,7 +1276,11 @@ async function ensureTermsAcceptedForEnrollment(db, userId, enrollmentId, latest
 }
 
 const initiateHdfcCheckout = asyncHandler(async (req, res) => {
-  const { enrollmentId } = req.body;
+  if (!req.user?.id) {
+    throw ApiError.unauthorized('UNAUTHENTICATED', 'Authentication is required for checkout.');
+  }
+
+  const { enrollmentId, referralCode } = req.body;
   const latestTerms = await prisma.termsVersion.findFirst({
     orderBy: { version: 'desc' },
   });
@@ -1319,10 +1299,41 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
 
     if (existingEnrollment) {
       await ensureTermsAcceptedForEnrollment(prisma, req.user.id, existingEnrollment.id, latestTerms);
+
+      let referredTpo = null;
+      if (referralCode && existingEnrollment.status === ENROLLMENT_STATUS.PENDING_PAYMENT) {
+        referredTpo = await resolveTpoReferralCode(referralCode);
+      }
+
+      const enrollmentUpdates = {};
       if (latestTerms && !existingEnrollment.termsAcceptedVersion) {
+        enrollmentUpdates.termsAcceptedVersion = latestTerms.version;
+      }
+      if (referredTpo) {
+        const prevSnapshot =
+          existingEnrollment.priceSnapshot && typeof existingEnrollment.priceSnapshot === 'object'
+            ? existingEnrollment.priceSnapshot
+            : {};
+        enrollmentUpdates.priceSnapshot = {
+          ...prevSnapshot,
+          referralCode: referredTpo.referralCode,
+          tpoId: referredTpo.id,
+        };
+      }
+      if (Object.keys(enrollmentUpdates).length > 0) {
         await prisma.enrollment.update({
           where: { id: existingEnrollment.id },
-          data: { termsAcceptedVersion: latestTerms.version },
+          data: enrollmentUpdates,
+        });
+      }
+
+      if (referredTpo && !req.user.referredByTpoId && typeof prisma.user?.update === 'function') {
+        await prisma.user.update({
+          where: { id: req.user.id },
+          data: {
+            referredByTpoId: referredTpo.id,
+            referralCodeUsed: referredTpo.referralCode,
+          },
         });
       }
 
@@ -1330,6 +1341,7 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
         enrollmentId: existingEnrollment.id,
         user: req.user,
         preferredProvider: 'hdfc',
+        ...(referredTpo ? { referralCode: referredTpo.referralCode } : {}),
       });
 
       return created(res, {
@@ -1399,6 +1411,15 @@ const initiateHdfcCheckout = asyncHandler(async (req, res) => {
 });
 
 const completeDemoCheckout = asyncHandler(async (req, res) => {
+  if (req.body?.termsAccepted === false) {
+    throw ApiError.validationError([
+      {
+        field: 'termsAccepted',
+        message: 'You must accept the terms and conditions before completing checkout.',
+      },
+    ]);
+  }
+
   const {
     user,
     domain,
@@ -1414,53 +1435,63 @@ const completeDemoCheckout = asyncHandler(async (req, res) => {
   } = await prepareModalCheckoutData(req.body, req.user);
 
   const { frontendGithubUrl, backendGithubUrl } = extractGithubRepos(req.body);
+  const latestTerms =
+    typeof prisma.termsVersion?.findFirst === 'function'
+      ? await prisma.termsVersion.findFirst({ orderBy: { version: 'desc' } })
+      : null;
 
-  // 7. Create Enrollment
-  const enrollment = await prisma.enrollment.create({
-    data: {
-      userId: user.id,
-      planId: plan.id,
-      projectId: project ? project.id : null,
-      track: normalizedTrack,
-      status: ENROLLMENT_STATUS.ACTIVE,
-      paymentStatus: PAYMENT_STATUS.SUCCESS,
-      activatedAt: new Date(),
-      projectAssignedAt: project ? new Date() : null,
-      priceSnapshot: {
-        amount,
-        currency: 'INR',
-        discount: 0,
-        payableAmount: amount,
-        designationName: resolvedDesignation || null,
-        companyName: resolvedCompanyName || null,
-        internshipId: resolvedInternshipId || null,
-        ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
-        ...(backendGithubUrl ? { backendGithubUrl } : {}),
-        ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
-      },
-    },
-  });
-
-  // 9. Create Payment
+  // 7 & 8. Create Enrollment, TermsAcceptance, and Payment atomically
   const orderId = `DEMO-TXN-${Math.floor(10000000 + Math.random() * 90000000)}`;
-  const payment = await prisma.payment.create({
-    data: {
-      enrollmentId: enrollment.id,
-      userId: user.id,
-      orderId,
-      provider: 'demo',
-      amount,
-      currency: 'INR',
-      status: PAYMENT_STATUS.SUCCESS,
-      gatewayReference: `pay_demo_${Math.random().toString(36).substring(2, 10)}`,
-      events: {
-        create: {
-          eventId: `evt_demo_${Date.now()}`,
-          type: 'payment.captured',
-          note: 'Demo payment completed directly in student modal.',
+  const { enrollment, payment } = await prisma.$transaction(async (tx) => {
+    const createdEnrollment = await tx.enrollment.create({
+      data: {
+        userId: user.id,
+        planId: plan.id,
+        projectId: project ? project.id : null,
+        track: normalizedTrack,
+        status: ENROLLMENT_STATUS.ACTIVE,
+        paymentStatus: PAYMENT_STATUS.SUCCESS,
+        termsAcceptedVersion: latestTerms ? latestTerms.version : null,
+        activatedAt: new Date(),
+        projectAssignedAt: project ? new Date() : null,
+        priceSnapshot: {
+          amount,
+          currency: 'INR',
+          discount: 0,
+          payableAmount: amount,
+          designationName: resolvedDesignation || null,
+          companyName: resolvedCompanyName || null,
+          internshipId: resolvedInternshipId || null,
+          ...(frontendGithubUrl ? { frontendGithubUrl } : {}),
+          ...(backendGithubUrl ? { backendGithubUrl } : {}),
+          ...(referredTpo ? { referralCode: referredTpo.referralCode, tpoId: referredTpo.id } : {}),
         },
       },
-    },
+    });
+
+    await ensureTermsAcceptedForEnrollment(tx, user.id, createdEnrollment.id, latestTerms);
+
+    const createdPayment = await tx.payment.create({
+      data: {
+        enrollmentId: createdEnrollment.id,
+        userId: user.id,
+        orderId,
+        provider: 'demo',
+        amount,
+        currency: 'INR',
+        status: PAYMENT_STATUS.SUCCESS,
+        gatewayReference: `pay_demo_${Math.random().toString(36).substring(2, 10)}`,
+        events: {
+          create: {
+            eventId: `evt_demo_${Date.now()}`,
+            type: 'payment.captured',
+            note: 'Demo payment completed directly in student modal.',
+          },
+        },
+      },
+    });
+
+    return { enrollment: createdEnrollment, payment: createdPayment };
   });
 
   // 9. Idempotently credit TPO earning ledger if referred (never exposed to student response)

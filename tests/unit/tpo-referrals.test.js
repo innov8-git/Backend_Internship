@@ -43,6 +43,13 @@ jest.mock('../../src/database', () => ({
     enrollment: {
       create: jest.fn(),
     },
+    termsVersion: {
+      findFirst: jest.fn().mockResolvedValue({ version: 1 }),
+    },
+    termsAcceptance: {
+      findFirst: jest.fn().mockResolvedValue(null),
+      create: jest.fn().mockResolvedValue({ id: 'terms-1', termsVersion: 1 }),
+    },
     payment: {
       create: jest.fn(),
     },
@@ -114,6 +121,9 @@ describe('TPO Referral Code Utilities', () => {
 describe('Admin TPO Controller', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    prisma.$transaction.mockImplementation(async (fn) => fn(prisma));
+    prisma.termsVersion.findFirst.mockResolvedValue({ version: 1 });
+    prisma.termsAcceptance.findFirst.mockResolvedValue(null);
   });
 
   it('creates a TPO with generated initials code and logs audit event', async () => {
@@ -199,6 +209,9 @@ describe('Admin TPO Controller', () => {
 describe('Auth Service TPO Referral Attribution', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    prisma.$transaction.mockImplementation(async (fn) => fn(prisma));
+    prisma.termsVersion.findFirst.mockResolvedValue({ version: 1 });
+    prisma.termsAcceptance.findFirst.mockResolvedValue(null);
   });
 
   it('links an active TPO code (case-insensitive) during student email registration', async () => {
@@ -319,6 +332,9 @@ describe('Auth Service TPO Referral Attribution', () => {
 describe('Demo Payment Checkout TPO Attribution', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    prisma.$transaction.mockImplementation(async (fn) => fn(prisma));
+    prisma.termsVersion.findFirst.mockResolvedValue({ version: 1 });
+    prisma.termsAcceptance.findFirst.mockResolvedValue(null);
   });
 
   it('links TPO code to student user during demo checkout and returns referralCodeUsed', async () => {

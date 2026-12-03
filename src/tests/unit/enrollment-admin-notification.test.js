@@ -20,9 +20,17 @@ jest.mock('../../database', () => ({
       findUnique: jest.fn(),
       update: jest.fn(),
     },
+    termsVersion: {
+      findFirst: jest.fn(),
+    },
+    termsAcceptance: {
+      findFirst: jest.fn(),
+      create: jest.fn(),
+    },
     payment: {
       create: jest.fn(),
     },
+    $transaction: jest.fn(),
   },
 }));
 
@@ -75,6 +83,9 @@ describe('Enrollment Admin Notification on New Student Enrollment', () => {
     prisma.domain.findFirst.mockResolvedValue({ id: 'dom-1', name: 'Banking' });
     prisma.internshipPlan.findFirst.mockResolvedValue({ id: 'plan-1', domainId: 'dom-1', durationMonths: 1 });
     prisma.project.findFirst.mockResolvedValue({ id: 'proj-1', title: 'ApexPay', slug: 'apexpay' });
+    prisma.termsVersion.findFirst.mockResolvedValue({ version: 2 });
+    prisma.termsAcceptance.findFirst.mockResolvedValue(null);
+    prisma.termsAcceptance.create.mockResolvedValue({ id: 'ta-1', termsVersion: 2 });
     prisma.enrollment.create.mockResolvedValue({ id: 'enr-1', track: 'web' });
     prisma.payment.create.mockResolvedValue({
       orderId: 'DEMO-TXN-12345678',
@@ -82,6 +93,7 @@ describe('Enrollment Admin Notification on New Student Enrollment', () => {
       currency: 'INR',
       status: 'SUCCESS',
     });
+    prisma.$transaction.mockImplementation(async (fn) => fn(prisma));
   });
 
   it('notifies active admins to assign a trainer after demo checkout', async () => {
