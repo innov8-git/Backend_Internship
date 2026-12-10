@@ -111,6 +111,14 @@ describe('Admin Offer Letter Audit Logging (Bug 3)', () => {
     await sendOfferLetter(req, res, next);
 
     expect(next).not.toHaveBeenCalled();
+    expect(sendOfferLetterEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: 'aarav@example.com',
+        studentName: 'Aarav',
+        duration: '3 Months',
+        companyName: 'Zoho',
+      }),
+    );
     expect(prisma.auditLog.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
