@@ -7,7 +7,10 @@ const { getWelcomeTrainerEmailTemplate } = require('./templates/welcome-trainer.
 const { getPaymentSuccessEmailTemplate } = require('./templates/payment-success.template');
 const { getPaymentFailedEmailTemplate } = require('./templates/payment-failed.template');
 const { getWelcomeTpoEmailTemplate } = require('./templates/welcome-tpo.template');
-const { getOfferLetterEmailTemplate } = require('./templates/offer-letter.template');
+const {
+  getOfferLetterEmailTemplate,
+  generateOfferLetterPdfBuffer,
+} = require('./templates/offer-letter.template');
 
 let transporter = null;
 
@@ -41,7 +44,15 @@ function getTransporter() {
  * @param {object} [options.payload] - Additional payload (for logging)
  * @returns {Promise<object>} EmailJob record
  */
-async function sendEmail({ to, subject, html, template = 'generic', link = null, payload = null }) {
+async function sendEmail({
+  to,
+  subject,
+  html,
+  template = 'generic',
+  link = null,
+  payload = null,
+  attachments = null,
+}) {
   // Create the email job record first
   const job = await prisma.emailJob.create({
     data: {
@@ -61,6 +72,7 @@ async function sendEmail({ to, subject, html, template = 'generic', link = null,
       to,
       subject,
       html,
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
     });
 
     // Update job status to SENT
@@ -408,7 +420,16 @@ async function sendTaskReviewedEmail({ to, studentName, taskTitle, decision, fee
  * @param {string} [options.companyName]
  * @param {string} [options.projectTitle]
  */
-async function sendOfferLetterEmail({ to, studentName, designationName, department, joiningDate, duration, companyName, projectTitle }) {
+async function sendOfferLetterEmail({
+  to,
+  studentName,
+  designationName,
+  department,
+  joiningDate,
+  duration,
+  companyName,
+  projectTitle,
+}) {
   const { subject, html } = getOfferLetterEmailTemplate({
     studentName,
     designationName,
@@ -419,12 +440,33 @@ async function sendOfferLetterEmail({ to, studentName, designationName, departme
     projectTitle,
   });
 
+  const pdfBuffer = await generateOfferLetterPdfBuffer({
+    studentName,
+    designationName,
+    department,
+    joiningDate,
+    duration,
+    companyName,
+  });
+
+  const safeSlug = String(studentName || 'Student')
+    .trim()
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'Student';
+
   return sendEmail({
     to,
     subject,
     html,
     template: 'offer-letter',
     payload: { studentName, designationName, department, joiningDate, duration, companyName, projectTitle },
+    attachments: [
+      {
+        filename: `Offer-Letter-${safeSlug}.pdf`,
+        content: pdfBuffer,
+        contentType: 'application/pdf',
+      },
+    ],
   });
 }
 

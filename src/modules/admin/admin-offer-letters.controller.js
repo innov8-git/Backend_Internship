@@ -2,6 +2,7 @@
 
 const { prisma } = require('../../database');
 const { sendOfferLetterEmail } = require('../../libs/email');
+const { formatOfferLetterDate } = require('../../libs/email/templates/offer-letter.template');
 const logger = require('../../libs/logger');
 const {
   ApiError,
@@ -171,13 +172,9 @@ const sendOfferLetter = asyncHandler(async (req, res) => {
   const companyName = snap.companyName || 'Alfre';
   const projectTitle = enrollment?.project?.title || null;
 
-  // Joining date = activatedAt or now
+  // Joining date = activatedAt or now (formatted e.g. "12th December 2026")
   const joiningRaw = enrollment?.activatedAt || new Date();
-  const joiningDate = new Date(joiningRaw).toLocaleDateString('en-IN', {
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  });
+  const joiningDate = formatOfferLetterDate(joiningRaw);
 
   // Send the email
   const emailResult = await sendOfferLetterEmail({
