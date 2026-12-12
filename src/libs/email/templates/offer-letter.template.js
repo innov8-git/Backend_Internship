@@ -276,23 +276,127 @@ function drawCornerDecorations(doc, width, height) {
     .fill('#1D4ED8');
   doc.restore();
 
-  // Side dotted curved pattern along left and right edges
+  // Side dotted curved pattern along left and right edges (subtle, tapered dots)
   doc.save();
-  for (let row = 0; row < 28; row += 1) {
-    const t = row / 27;
-    const y = 215 + t * 380;
-    const curveShift = Math.sin(t * Math.PI) * 14;
+  for (let row = 0; row < 34; row += 1) {
+    const t = row / 33;
+    const y = 205 + t * 400;
+    const arch = Math.sin(t * Math.PI);
+    const curveShift = arch * 18;
     for (let col = 0; col < 5; col += 1) {
-      const alpha = 0.72 - col * 0.14;
-      const dotRadius = 1.35 - col * 0.14;
-      const xLeft = 8 + col * 8 + curveShift * 0.45;
-      const xRight = width - 8 - col * 8 - curveShift * 0.45;
-      doc.fillOpacity(alpha).fillColor('#1E3A5F');
-      doc.circle(xLeft, y, dotRadius).fill();
-      doc.circle(xRight, y, dotRadius).fill();
+      const fade = (0.58 - col * 0.1) * (0.45 + 0.55 * arch);
+      const dotRadius = Math.max(0.55, 1.05 - col * 0.11);
+      const stagger = col % 2 === 1 ? 5.5 : 0;
+      const xLeft = 6 + col * 6.5 + curveShift * 0.4;
+      const xRight = width - 6 - col * 6.5 - curveShift * 0.4;
+      doc.fillOpacity(fade).fillColor('#1E3A5F');
+      doc.circle(xLeft, y + stagger, dotRadius).fill();
+      doc.circle(xRight, y + stagger, dotRadius).fill();
     }
   }
   doc.restore();
+}
+
+/**
+ * Splits rich-text runs ({ text, bold }) into wrapped lines that fit `maxWidth`
+ * using PDFKit's font metrics so inline bold text never overlaps when centered.
+ */
+function layoutRichTextLines(doc, runs, maxWidth, fontSize) {
+  const measure = (text, bold) =>
+    doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(fontSize).widthOfString(text);
+
+  const tokens = [];
+  for (const run of runs) {
+    const parts = String(run.text || '').split(/(\s+)/);
+    for (const part of parts) {
+      if (!part) continue;
+      const isSpace = /^\s+$/.test(part);
+      const text = isSpace ? ' ' : part;
+      tokens.push({
+        text,
+        bold: Boolean(run.bold),
+        isSpace,
+        width: measure(text, Boolean(run.bold)),
+      });
+    }
+  }
+
+  // Group adjacent non-space tokens so trailing punctuation (e.g. ".") stays attached across font changes
+  const items = [];
+  for (const token of tokens) {
+    if (token.isSpace) {
+      items.push(token);
+      continue;
+    }
+    const prev = items[items.length - 1];
+    if (prev && !prev.isSpace) {
+      prev.parts.push(token);
+      prev.width += token.width;
+    } else {
+      items.push({ isSpace: false, parts: [token], width: token.width });
+    }
+  }
+
+  const lines = [];
+  let current = [];
+  let currentWidth = 0;
+
+  const trimTrailingSpaces = (line) => {
+    while (line.length > 0 && line[line.length - 1].isSpace) {
+      line.pop();
+    }
+    return line;
+  };
+
+  for (const item of items) {
+    if (item.isSpace) {
+      if (current.length === 0 || current[current.length - 1].isSpace) continue;
+      current.push(item);
+      currentWidth += item.width;
+      continue;
+    }
+
+    if (currentWidth + item.width > maxWidth && current.some((entry) => !entry.isSpace)) {
+      trimTrailingSpaces(current);
+      if (current.length > 0) lines.push(current.flatMap((entry) => (entry.isSpace ? [entry] : entry.parts)));
+      current = [item];
+      currentWidth = item.width;
+    } else {
+      current.push(item);
+      currentWidth += item.width;
+    }
+  }
+
+  trimTrailingSpaces(current);
+  if (current.length > 0) lines.push(current.flatMap((entry) => (entry.isSpace ? [entry] : entry.parts)));
+  return lines;
+}
+
+function drawCenteredRichParagraph(
+  doc,
+  runs,
+  x,
+  startY,
+  width,
+  { fontSize = 12.5, lineHeight = 20, color = '#1E293B' } = {},
+) {
+  const lines = layoutRichTextLines(doc, runs, width, fontSize);
+  lines.forEach((line, idx) => {
+    const totalWidth = line.reduce((sum, token) => sum + token.width, 0);
+    let cursorX = x + Math.max(0, (width - totalWidth) / 2);
+    const cursorY = startY + idx * lineHeight;
+
+    for (const token of line) {
+      doc
+        .font(token.bold ? 'Helvetica-Bold' : 'Helvetica')
+        .fontSize(fontSize)
+        .fillColor(color)
+        .text(token.text, cursorX, cursorY, { lineBreak: false });
+      cursorX += token.width;
+    }
+  });
+
+  return startY + lines.length * lineHeight;
 }
 
 /**
@@ -375,62 +479,55 @@ function generateOfferLetterPdfBuffer({
         align: 'center',
       });
 
-    // Body copy (centered with inline bold emphasis for company, joining date, and duration)
+    // Body copy (centered rich-text wrapping so bold fields never overlap)
     const bodyX = 76;
     const bodyWidth = width - bodyX * 2;
-    const bodyOptions = {
-      width: bodyWidth,
-      align: 'center',
-      lineGap: 5,
-    };
+    const paragraphStyle = { fontSize: 12.5, lineHeight: 20.5, color: '#1E293B' };
 
-    doc
-      .font('Helvetica')
-      .fontSize(12.5)
-      .fillColor('#1E293B')
-      .text('We are pleased to offer you an internship at ', bodyX, 434, {
-        ...bodyOptions,
-        continued: true,
-      })
-      .font('Helvetica-Bold')
-      .text(displayCompany, { continued: true })
-      .font('Helvetica')
-      .text(
-        ` for the position of ${displayDesignation} in the ${displayDepartment} Department. Your internship will start from `,
-        { continued: true },
-      )
-      .font('Helvetica-Bold')
-      .text(displayJoiningDate, { continued: true })
-      .font('Helvetica')
-      .text(' and will be for a duration of ', { continued: true })
-      .font('Helvetica-Bold')
-      .text(displayDuration, { continued: true })
-      .font('Helvetica')
-      .text('.', { continued: false });
+    let nextY = drawCenteredRichParagraph(
+      doc,
+      [
+        { text: 'We are pleased to offer you an internship at ' },
+        { text: displayCompany, bold: true },
+        { text: ` for the position of ${displayDesignation} in the ${displayDepartment} Department. Your internship will start from ` },
+        { text: displayJoiningDate, bold: true },
+        { text: ' and will be for a duration of ' },
+        { text: displayDuration, bold: true },
+        { text: '.' },
+      ],
+      bodyX,
+      432,
+      bodyWidth,
+      paragraphStyle,
+    );
 
-    doc.moveDown(0.55);
-    doc
-      .font('Helvetica')
-      .fontSize(12.5)
-      .fillColor('#1E293B')
-      .text(
-        'During this period, you will get an opportunity to learn new skills and gain practical experience by working on company projects.',
-        bodyX,
-        doc.y,
-        bodyOptions,
-      );
+    nextY += 8;
+    nextY = drawCenteredRichParagraph(
+      doc,
+      [
+        {
+          text: 'During this period, you will get an opportunity to learn new skills and gain practical experience by working on company projects.',
+        },
+      ],
+      bodyX,
+      nextY,
+      bodyWidth,
+      paragraphStyle,
+    );
 
-    doc.moveDown(0.45);
-    doc
-      .font('Helvetica')
-      .fontSize(12.5)
-      .fillColor('#1E293B')
-      .text(
-        'We welcome you to our team and wish you all the best for your future.',
-        bodyX,
-        doc.y,
-        bodyOptions,
-      );
+    nextY += 8;
+    drawCenteredRichParagraph(
+      doc,
+      [
+        {
+          text: 'We welcome you to our team and wish you all the best for your future.',
+        },
+      ],
+      bodyX,
+      nextY,
+      bodyWidth,
+      paragraphStyle,
+    );
 
     // Signatory block
     doc
@@ -459,4 +556,5 @@ module.exports = {
   getOfferLetterEmailTemplate,
   generateOfferLetterPdfBuffer,
   formatOfferLetterDate,
+  layoutRichTextLines,
 };

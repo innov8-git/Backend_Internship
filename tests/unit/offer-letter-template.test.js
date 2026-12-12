@@ -28,6 +28,7 @@ const {
   getOfferLetterEmailTemplate,
   generateOfferLetterPdfBuffer,
   formatOfferLetterDate,
+  layoutRichTextLines,
 } = require('../../src/libs/email/templates/offer-letter.template');
 const { sendOfferLetterEmail } = require('../../src/libs/email');
 
@@ -79,6 +80,43 @@ describe('Final Offer Letter Template & PDF Email Attachment', () => {
 
     expect(Buffer.isBuffer(pdfBuffer)).toBe(true);
     expect(pdfBuffer.length).toBeGreaterThan(1500);
+    expect(pdfBuffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
+  });
+
+  it('wraps mixed bold and regular tokens within maxWidth without overlapping text', async () => {
+    const PDFDocument = require('pdfkit');
+    const doc = new PDFDocument({ size: 'A4', margin: 0 });
+    const maxWidth = 443;
+    const lines = layoutRichTextLines(
+      doc,
+      [
+        { text: 'We are pleased to offer you an internship at ' },
+        { text: 'V-Proteins Private Limited', bold: true },
+        { text: ' for the position of Trainee Software Engineer in the Insurance Department. Your internship will start from ' },
+        { text: '10th December 2026', bold: true },
+        { text: ' and will be for a duration of ' },
+        { text: '3 Months', bold: true },
+        { text: '.' },
+      ],
+      maxWidth,
+      12.5,
+    );
+
+    expect(lines.length).toBeGreaterThanOrEqual(3);
+    for (const line of lines) {
+      const totalWidth = line.reduce((sum, token) => sum + token.width, 0);
+      expect(totalWidth).toBeLessThanOrEqual(maxWidth);
+      expect(line[line.length - 1].isSpace).toBe(false);
+    }
+
+    const pdfBuffer = await generateOfferLetterPdfBuffer({
+      studentName: 'Tanuja Patil',
+      designationName: 'Trainee Software Engineer',
+      department: 'Insurance',
+      joiningDate: '10th December 2026',
+      duration: '3 Months',
+      companyName: 'V-Proteins',
+    });
     expect(pdfBuffer.subarray(0, 5).toString('utf8')).toBe('%PDF-');
   });
 
