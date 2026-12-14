@@ -7,7 +7,10 @@ const { getWelcomeTrainerEmailTemplate } = require('./templates/welcome-trainer.
 const { getPaymentSuccessEmailTemplate } = require('./templates/payment-success.template');
 const { getPaymentFailedEmailTemplate } = require('./templates/payment-failed.template');
 const { getWelcomeTpoEmailTemplate } = require('./templates/welcome-tpo.template');
-const { getOfferLetterEmailTemplate } = require('./templates/offer-letter.template');
+const {
+  getOfferLetterEmailTemplate,
+  generateOfferLetterPdfBuffer,
+} = require('./templates/offer-letter.template');
 const { getCertificateIssuedEmailTemplate } = require('./templates/certificate-issued.template');
 
 let transporter = null;
@@ -467,7 +470,16 @@ async function sendTaskReviewedEmail({ to, studentName, taskTitle, decision, fee
  * @param {string} [options.companyName]
  * @param {string} [options.projectTitle]
  */
-async function sendOfferLetterEmail({ to, studentName, designationName, department, joiningDate, duration, companyName, projectTitle }) {
+async function sendOfferLetterEmail({
+  to,
+  studentName,
+  designationName,
+  department,
+  joiningDate,
+  duration,
+  companyName,
+  projectTitle,
+}) {
   const { subject, html } = getOfferLetterEmailTemplate({
     studentName,
     designationName,
@@ -478,12 +490,33 @@ async function sendOfferLetterEmail({ to, studentName, designationName, departme
     projectTitle,
   });
 
+  const pdfBuffer = await generateOfferLetterPdfBuffer({
+    studentName,
+    designationName,
+    department,
+    joiningDate,
+    duration,
+    companyName,
+  });
+
+  const safeSlug = String(studentName || 'Student')
+    .trim()
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'Student';
+
   return sendEmail({
     to,
     subject,
     html,
     template: 'offer-letter',
     payload: { studentName, designationName, department, joiningDate, duration, companyName, projectTitle },
+    attachments: [
+      {
+        filename: `Offer-Letter-${safeSlug}.pdf`,
+        content: pdfBuffer,
+        contentType: 'application/pdf',
+      },
+    ],
   });
 }
 
