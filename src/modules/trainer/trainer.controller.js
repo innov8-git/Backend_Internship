@@ -14,15 +14,12 @@ const {
   REVIEW_STATUS,
   REVIEW_DECISION,
   CERTIFICATE_STATUS,
-  EMAIL_STATUS,
   ENROLLMENT_STATUS,
   ENROLLMENT_TYPE,
   MEMBER_STATUS,
 } = require('../../common/constants');
-const {
-  sendCertificateIssuedEmail,
-  sendTaskReviewedEmail,
-} = require('../../libs/email');
+const { sendTaskReviewedEmail } = require('../../libs/email');
+const { buildDefaultDetails } = require('../certificates/certificate-details');
 const { addAudit } = require('../audit-log/audit-log.service');
 const {
   createNotificationsForUsers,
@@ -123,24 +120,6 @@ async function trainerCanAccessSubmission(trainerId, submission) {
   return false;
 }
 
-async function nextCertificateNo() {
-  const year = new Date().getFullYear();
-  const prefix = `IP-${year}-`;
-
-  const certs = await prisma.certificate.findMany({
-    where: { certificateNo: { startsWith: prefix } },
-    select: { certificateNo: true },
-  });
-
-  let highest = 0;
-  certs.forEach((c) => {
-    const num = parseInt(c.certificateNo.slice(prefix.length), 10);
-    if (!Number.isNaN(num) && num > highest) highest = num;
-  });
-
-  return `${prefix}${String(highest + 1).padStart(6, '0')}`;
-}
-
 async function unlockDependents(enrollmentId, teamId) {
   return reconcileTaskUnlocks({ enrollmentId, teamId, db: prisma });
 }
@@ -158,8 +137,13 @@ async function checkCertificateEligibility(enrollmentId, teamId) {
     where: teamId
       ? { teamId, status: { not: ENROLLMENT_STATUS.CANCELLED } }
       : { id: enrollmentId },
-    include: { user: true, plan: { include: { designation: true } } },
+    include: {
+      user: true,
+      plan: { include: { designation: true, domain: true } },
+    },
   });
+
+  const completedAt = new Date();
 
   for (const enrollment of targetEnrollments) {
     if (enrollment.status === ENROLLMENT_STATUS.COMPLETED) continue;
@@ -169,14 +153,20 @@ async function checkCertificateEligibility(enrollmentId, teamId) {
     });
     if (existing) continue;
 
-    const certNo = await nextCertificateNo();
+    const draftDetails = buildDefaultDetails({
+      user: enrollment.user,
+      enrollment: { ...enrollment, completedAt },
+    });
+
     const certificate = await prisma.certificate.create({
       data: {
-        certificateNo: certNo,
+        certificateNo: null,
         userId: enrollment.userId,
         enrollmentId: enrollment.id,
-        status: CERTIFICATE_STATUS.ISSUED,
-        emailStatus: EMAIL_STATUS.SENT,
+        status: CERTIFICATE_STATUS.PENDING_APPROVAL,
+        issuedAt: null,
+        emailStatus: null,
+        details: draftDetails,
       },
     });
 
@@ -184,30 +174,33 @@ async function checkCertificateEligibility(enrollmentId, teamId) {
       where: { id: enrollment.id },
       data: {
         status: ENROLLMENT_STATUS.COMPLETED,
-        completedAt: new Date(),
+        completedAt,
         certificateId: certificate.id,
       },
     });
 
+    const designationName = enrollment.plan?.designation?.name || 'internship';
+
     if (enrollment.user) {
       await createNotificationsForUsers([enrollment.user.id], {
-        type: 'CERTIFICATE_ISSUED',
-        title: `Certificate issued (${certNo})`,
-        message: `Congratulations! All tasks are approved and your ${enrollment.plan?.designation?.name || 'internship'} certificate is ready to download.`,
+        type: 'CERTIFICATE_PENDING_APPROVAL',
+        title: 'Internship completed — certificate awaiting approval',
+        message: `Congratulations! All tasks are approved. Your ${designationName} certificate has been queued for admin review and will be emailed once approved.`,
         link: '/certificate',
-        metadata: { certificateId: certificate.id, certificateNo: certNo },
+        metadata: { certificateId: certificate.id, enrollmentId: enrollment.id },
       });
 
-      try {
-        await sendCertificateIssuedEmail(
-          enrollment.user.email,
-          enrollment.user.name,
-          certNo,
-          enrollment.plan?.designation?.name || 'Internship',
-        );
-      } catch (err) {
-        logger.warn('Failed to send certificate email:', err.message);
-      }
+      await notifyAdmins({
+        type: 'CERTIFICATE_PENDING_APPROVAL',
+        title: `Certificate awaiting approval — ${enrollment.user.name || 'Student'}`,
+        message: `${enrollment.user.name || 'A student'} completed all tasks for ${designationName}. Review and approve their certificate to send it.`,
+        link: '/admin/certificates?status=PENDING_APPROVAL',
+        metadata: {
+          certificateId: certificate.id,
+          enrollmentId: enrollment.id,
+          studentId: enrollment.user.id,
+        },
+      });
     }
   }
 }

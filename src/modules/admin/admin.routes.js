@@ -6,6 +6,7 @@ const adminQuestionsController = require('./admin-questions.controller');
 const adminTpoController = require('./admin-tpo.controller');
 const adminChangeRequestsController = require('./admin-change-requests.controller');
 const adminOfferLettersController = require('./admin-offer-letters.controller');
+const adminCertificatesController = require('./admin-certificates.controller');
 const internshipsController = require('../internships/internships.controller');
 const { validateInternshipPayload } = require('../internships/internships.validator');
 const trainerApplicationsController = require('../trainer-applications/trainer-applications.controller');
@@ -109,8 +110,15 @@ router.post('/payments/:id/sync', adminController.syncAdminPayment);
 router.post('/payments/:id/refund', adminController.refundAdminPayment);
 
 // ─── Certificates ────────────────────────────────────────────────────────────
-router.get('/certificates', adminController.listAdminCertificates);
-router.post('/certificates/:id/resend', adminController.resendCertificateEmail);
+router.get('/certificates', adminCertificatesController.listAdminCertificates);
+router.get('/certificates/:id', adminCertificatesController.getAdminCertificate);
+router.patch('/certificates/:id', adminCertificatesController.updateAdminCertificate);
+router.get('/certificates/:id/preview', adminCertificatesController.previewAdminCertificate);
+router.post('/certificates/:id/approve', adminCertificatesController.approveAdminCertificate);
+router.post('/certificates/:id/reject', adminCertificatesController.rejectAdminCertificate);
+router.post('/certificates/:id/reopen', adminCertificatesController.reopenAdminCertificate);
+router.post('/certificates/:id/revoke', adminCertificatesController.revokeAdminCertificate);
+router.post('/certificates/:id/resend', adminCertificatesController.resendCertificateEmail);
 
 // ─── Offer Letters ───────────────────────────────────────────────────────────
 router.get('/offer-letters', adminOfferLettersController.listOfferLetters);

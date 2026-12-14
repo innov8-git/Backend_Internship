@@ -108,7 +108,9 @@ const MEMBER_STATUS = Object.freeze({
 });
 
 const CERTIFICATE_STATUS = Object.freeze({
+  PENDING_APPROVAL: 'PENDING_APPROVAL',
   ISSUED: 'ISSUED',
+  REJECTED: 'REJECTED',
   REVOKED: 'REVOKED',
 });
 

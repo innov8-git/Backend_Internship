@@ -294,9 +294,13 @@ const getAdminStats = asyncHandler(async (_req, res) => {
       flagged: payments.filter((p) => Boolean(p.flagged)).length,
     },
     certificates: {
+      pendingApproval: certificates.filter((c) => c.status === CERTIFICATE_STATUS.PENDING_APPROVAL).length,
       issued: certificates.filter((c) => c.status === CERTIFICATE_STATUS.ISSUED).length,
+      rejected: certificates.filter((c) => c.status === CERTIFICATE_STATUS.REJECTED).length,
       revoked: certificates.filter((c) => c.status === CERTIFICATE_STATUS.REVOKED).length,
-      emailFailed: certificates.filter((c) => c.emailStatus === EMAIL_STATUS.FAILED).length,
+      emailFailed: certificates.filter(
+        (c) => c.status === CERTIFICATE_STATUS.ISSUED && c.emailStatus === EMAIL_STATUS.FAILED,
+      ).length,
     },
     submissions: {
       pending: pendingSubmissions,

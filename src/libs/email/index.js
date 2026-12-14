@@ -8,6 +8,7 @@ const { getPaymentSuccessEmailTemplate } = require('./templates/payment-success.
 const { getPaymentFailedEmailTemplate } = require('./templates/payment-failed.template');
 const { getWelcomeTpoEmailTemplate } = require('./templates/welcome-tpo.template');
 const { getOfferLetterEmailTemplate } = require('./templates/offer-letter.template');
+const { getCertificateIssuedEmailTemplate } = require('./templates/certificate-issued.template');
 
 let transporter = null;
 
@@ -41,7 +42,15 @@ function getTransporter() {
  * @param {object} [options.payload] - Additional payload (for logging)
  * @returns {Promise<object>} EmailJob record
  */
-async function sendEmail({ to, subject, html, template = 'generic', link = null, payload = null }) {
+async function sendEmail({
+  to,
+  subject,
+  html,
+  template = 'generic',
+  link = null,
+  payload = null,
+  attachments = null,
+}) {
   // Create the email job record first
   const job = await prisma.emailJob.create({
     data: {
@@ -61,6 +70,7 @@ async function sendEmail({ to, subject, html, template = 'generic', link = null,
       to,
       subject,
       html,
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {}),
     });
 
     // Update job status to SENT
@@ -293,21 +303,70 @@ async function sendPaymentFailedEmail(arg1, arg2, arg3, arg4, arg5, arg6) {
   });
 }
 
-async function sendCertificateIssuedEmail(to, name, certificateNo, designationName) {
-  const verifyUrl = `${config.clientUrl || 'http://localhost:5173'}/verify/${encodeURIComponent(certificateNo)}`;
-  const html = `
-    <h2>Congratulations, ${name || 'Graduate'}!</h2>
-    <p>You have successfully completed your <strong>${designationName || 'Internship'}</strong> program.</p>
-    <p>Your verifiable certificate number is <strong>${certificateNo}</strong>.</p>
-    <p><a href="${verifyUrl}" style="display:inline-block;padding:12px 24px;background:#10B981;color:white;text-decoration:none;border-radius:8px;">Verify Certificate</a></p>
-  `;
+/**
+ * Send a certificate-issued email (optionally with the generated PDF attached).
+ * Supports both an options object `{ to, name, certificateNo, details, pdfBuffer }`
+ * and the legacy positional signature `(to, name, certificateNo, designationName)`.
+ */
+async function sendCertificateIssuedEmail(arg1, arg2, arg3, arg4) {
+  let to;
+  let name;
+  let certificateNo;
+  let details = {};
+  let pdfBuffer = null;
+
+  if (typeof arg1 === 'object' && arg1 !== null) {
+    to = arg1.to;
+    name = arg1.name || arg1.details?.studentName;
+    certificateNo = arg1.certificateNo;
+    details = arg1.details || {};
+    pdfBuffer = arg1.pdfBuffer || null;
+  } else {
+    to = arg1;
+    name = arg2;
+    certificateNo = arg3;
+    details = { designation: arg4 || 'Internship', studentName: arg2 };
+  }
+
+  const baseUrl = config.clientUrl || 'http://localhost:5173';
+  const verifyUrl = `${baseUrl}/verify/${encodeURIComponent(certificateNo)}`;
+  const portalUrl = `${baseUrl}/certificate`;
+
+  const { subject, html } = getCertificateIssuedEmailTemplate({
+    studentName: details.studentName || name || 'Graduate',
+    salutation: details.salutation || '',
+    certificateNo,
+    companyName: details.companyName,
+    designation: details.designation,
+    department: details.department,
+    startDate: details.startDate,
+    endDate: details.endDate,
+    verifyUrl,
+    portalUrl,
+  });
+
+  const attachments = pdfBuffer
+    ? [
+        {
+          filename: `Certificate-${certificateNo}.pdf`,
+          content: pdfBuffer,
+          contentType: 'application/pdf',
+        },
+      ]
+    : null;
+
   return sendEmail({
     to,
-    subject: `Your Internship Certificate (${certificateNo}) is Ready`,
+    subject,
     html,
     template: 'certificate-issued',
     link: verifyUrl,
-    payload: { certificateNo, designationName },
+    payload: {
+      certificateNo,
+      designationName: details.designation || 'Internship',
+      hasAttachment: Boolean(pdfBuffer),
+    },
+    attachments,
   });
 }
 
