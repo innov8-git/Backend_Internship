@@ -113,7 +113,9 @@ enum MemberStatus {
 }
 
 enum CertificateStatus {
+  PENDING_APPROVAL
   ISSUED
+  REJECTED
   REVOKED
 }
 
@@ -208,6 +210,7 @@ model User {
   teamMemberships    TeamMember[]
   githubConnection   GithubConnection?
   certificates       Certificate[]
+  approvedCertificates Certificate[]    @relation("CertificateApprover")
   trainerAssignments TrainerAssignment[] @relation("Trainer")
   tokens             Token[]
   auditLogs          AuditLog[]
@@ -772,19 +775,33 @@ model GithubConnection {
 
 model Certificate {
   id            String            @id @default(uuid())
-  certificateNo String            @unique
+  // Assigned only when an admin approves the certificate (null while pending / rejected).
+  certificateNo String?           @unique
   userId        String
   enrollmentId  String            @unique
-  status        CertificateStatus @default(ISSUED)
-  issuedAt      DateTime          @default(now())
-  emailStatus   EmailStatus       @default(PENDING)
+  status        CertificateStatus @default(PENDING_APPROVAL)
+  // Set when the certificate is approved & sent.
+  issuedAt      DateTime?
+  // Null until a send has been attempted.
+  emailStatus   EmailStatus?
+  // Editable draft while PENDING_APPROVAL; frozen snapshot once ISSUED.
+  // { salutation, studentName, companyName, designation, department, startDate, endDate }
+  details       Json?
+  approvedById  String?
+  approvedAt    DateTime?
+  rejectedAt    DateTime?
+  rejectReason  String?
   revokedAt     DateTime?
   revokeReason  String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @default(now()) @updatedAt
 
   user       User       @relation(fields: [userId], references: [id])
+  approvedBy User?      @relation("CertificateApprover", fields: [approvedById], references: [id], onDelete: SetNull)
   enrollment Enrollment @relation("EnrollmentCertificate", fields: [enrollmentId], references: [id])
 
   @@index([userId])
+  @@index([status])
   @@map("certificates")
 }
 

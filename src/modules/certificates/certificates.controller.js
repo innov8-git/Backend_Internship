@@ -1,4 +1,6 @@
-const PDFDocument = require('pdfkit');
+'use strict';
+
+const config = require('../../config');
 const { prisma } = require('../../database');
 const {
   ApiError,
@@ -8,26 +10,38 @@ const {
   paginatedResponse,
 } = require('../../utils');
 const { CERTIFICATE_STATUS, ROLES } = require('../../common/constants');
+const { SIGNATORY, resolveDetails } = require('./certificate-details');
+const { generateCertificatePdf } = require('./certificate-pdf.service');
 
 const DOWNLOAD_TTL_MINUTES = 5;
+
+function buildAbsoluteVerifyUrl(certificateNo) {
+  if (!certificateNo) return null;
+  const baseUrl = (config.clientUrl || 'http://localhost:5173').replace(/\/+$/, '');
+  return `${baseUrl}/verify/${encodeURIComponent(certificateNo)}`;
+}
 
 function certificateDto(certificate) {
   if (!certificate) return null;
   const enrollment = certificate.enrollment;
   const plan = enrollment?.plan;
   const user = certificate.user;
+  const details = resolveDetails(certificate);
 
   return {
     _id: certificate.id,
-    certificateNo: certificate.certificateNo,
+    certificateNo: certificate.certificateNo || null,
     userId: certificate.userId,
     enrollmentId: certificate.enrollmentId,
     status: certificate.status,
-    issuedAt: certificate.issuedAt,
-    emailStatus: certificate.emailStatus,
+    issuedAt: certificate.issuedAt || null,
+    emailStatus: certificate.emailStatus || null,
     revokedAt: certificate.revokedAt || null,
     revokeReason: certificate.revokeReason || null,
-    studentName: user?.name || null,
+    createdAt: certificate.createdAt || null,
+    studentName: details.studentName || user?.name || null,
+    details,
+    signatory: SIGNATORY,
     designation: plan?.designation
       ? { _id: plan.designation.id, name: plan.designation.name, slug: plan.designation.slug }
       : null,
@@ -35,49 +49,32 @@ function certificateDto(certificate) {
       ? { _id: plan.domain.id, name: plan.domain.name, slug: plan.domain.slug }
       : null,
     durationMonths: plan?.durationMonths || null,
-    verifyUrl: `/certificates/${certificate.certificateNo}/verify`,
+    verifyUrl: certificate.certificateNo
+      ? `/certificates/${certificate.certificateNo}/verify`
+      : null,
   };
 }
 
-function generateCertificatePdfBuffer({
-  certificateNo,
-  studentName,
-  designation,
-  domain,
-  durationMonths,
-  issuedAt,
-  verifyUrl,
-}) {
-  return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ layout: 'landscape', size: 'A4', margin: 40 });
-    const chunks = [];
-    doc.on('data', (chunk) => chunks.push(chunk));
-    doc.on('end', () => resolve(Buffer.concat(chunks)));
-    doc.on('error', reject);
-
-    // Decorative borders
-    doc.rect(20, 20, doc.page.width - 40, doc.page.height - 40).lineWidth(3).stroke('#2563EB');
-    doc.rect(25, 25, doc.page.width - 50, doc.page.height - 50).lineWidth(1).stroke('#93C5FD');
-
-    doc.moveDown(3);
-    doc.fontSize(28).fillColor('#1E3A8A').text('CERTIFICATE OF COMPLETION', { align: 'center' });
-    doc.moveDown(1.5);
-    doc.fontSize(14).fillColor('#4B5563').text('This is proudly presented to', { align: 'center' });
-    doc.moveDown(0.8);
-    doc.fontSize(24).fillColor('#111827').text(studentName || 'Student', { align: 'center', underline: true });
-    doc.moveDown(0.8);
-    doc.fontSize(14).fillColor('#4B5563').text(`for successfully completing the ${durationMonths || 1}-month internship in`, { align: 'center' });
-    doc.moveDown(0.5);
-    doc.fontSize(18).fillColor('#2563EB').text(`${designation || 'Intern'} - ${domain || 'Domain'}`, { align: 'center' });
-    doc.moveDown(3);
-    doc.fontSize(10).fillColor('#6B7280').text(`Certificate No: ${certificateNo}  |  Issued: ${new Date(issuedAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}`, { align: 'center' });
-    if (verifyUrl) {
-      doc.moveDown(0.5);
-      doc.fontSize(9).fillColor('#9CA3AF').text(`Verify online: ${verifyUrl}`, { align: 'center' });
-    }
-
-    doc.end();
-  });
+/**
+ * Student-facing DTO for /certificates/mine:
+ * - ISSUED / REVOKED return full details + certificateNo + verifyUrl.
+ * - PENDING_APPROVAL / REJECTED return only status & enrollmentId so unapproved
+ *   drafts never leak to the student before admin approval.
+ */
+function studentCertificateDto(certificate) {
+  if (!certificate) return null;
+  if (
+    certificate.status === CERTIFICATE_STATUS.PENDING_APPROVAL ||
+    certificate.status === CERTIFICATE_STATUS.REJECTED
+  ) {
+    return {
+      _id: certificate.id,
+      enrollmentId: certificate.enrollmentId,
+      status: certificate.status,
+      createdAt: certificate.createdAt || null,
+    };
+  }
+  return certificateDto(certificate);
 }
 
 // ─── Handlers ────────────────────────────────────────────────────────────────
@@ -97,13 +94,13 @@ const getMyCertificates = asyncHandler(async (req, res) => {
           },
         },
       },
-      orderBy: { issuedAt: 'desc' },
+      orderBy: [{ issuedAt: 'desc' }, { createdAt: 'desc' }],
       skip,
       take: limit,
     }),
   ]);
 
-  ok(res, paginatedResponse(certs.map(certificateDto), total, page, limit));
+  ok(res, paginatedResponse(certs.map(studentCertificateDto), total, page, limit));
 });
 
 const downloadCertificate = asyncHandler(async (req, res) => {
@@ -123,7 +120,8 @@ const downloadCertificate = asyncHandler(async (req, res) => {
 
   if (!certificate) throw ApiError.notFound('Certificate not found.');
 
-  if (certificate.userId !== req.user.id && !req.user.roles.includes(ROLES.ADMIN)) {
+  const isAdmin = req.user.roles.includes(ROLES.ADMIN);
+  if (certificate.userId !== req.user.id && !isAdmin) {
     throw ApiError.forbidden('FORBIDDEN', 'Access denied.');
   }
 
@@ -134,15 +132,19 @@ const downloadCertificate = asyncHandler(async (req, res) => {
     );
   }
 
-  const dto = certificateDto(certificate);
-  const pdfBuffer = await generateCertificatePdfBuffer({
-    certificateNo: dto.certificateNo,
-    studentName: dto.studentName,
-    designation: dto.designation?.name,
-    domain: dto.domain?.name,
-    durationMonths: dto.durationMonths,
-    issuedAt: dto.issuedAt,
-    verifyUrl: dto.verifyUrl,
+  if (certificate.status !== CERTIFICATE_STATUS.ISSUED && !isAdmin) {
+    throw ApiError.forbidden(
+      'CERTIFICATE_NOT_APPROVED',
+      'This certificate is awaiting admin approval and cannot be downloaded yet.',
+    );
+  }
+
+  const details = resolveDetails(certificate);
+  const pdfBuffer = await generateCertificatePdf({
+    details,
+    certificateNo: certificate.certificateNo,
+    verifyUrl: buildAbsoluteVerifyUrl(certificate.certificateNo),
+    preview: certificate.status !== CERTIFICATE_STATUS.ISSUED,
   });
 
   const dataUrl = `data:application/pdf;base64,${pdfBuffer.toString('base64')}`;
@@ -157,8 +159,10 @@ const verifyCertificate = asyncHandler(async (req, res) => {
   const certificate = await prisma.certificate.findFirst({
     where: {
       certificateNo: { equals: certificateNo, mode: 'insensitive' },
+      status: { in: [CERTIFICATE_STATUS.ISSUED, CERTIFICATE_STATUS.REVOKED] },
     },
     include: {
+      user: { select: { name: true } },
       enrollment: {
         include: {
           plan: { include: { designation: true, domain: true } },
@@ -170,13 +174,20 @@ const verifyCertificate = asyncHandler(async (req, res) => {
   if (!certificate) throw ApiError.notFound('Certificate not found.');
 
   const plan = certificate.enrollment?.plan;
+  const details = resolveDetails(certificate);
 
-  // Minimal public verification info (never student contact info)
+  // Public verification payload — includes holder name & approved details, never contact info.
   ok(res, {
     certificateNo: certificate.certificateNo,
     status: certificate.status,
-    designation: plan?.designation?.name || null,
-    domain: plan?.domain?.name || null,
+    studentName: [details.salutation, details.studentName || certificate.user?.name]
+      .filter(Boolean)
+      .join(' ') || null,
+    companyName: details.companyName || null,
+    designation: details.designation || plan?.designation?.name || null,
+    domain: details.department || plan?.domain?.name || null,
+    startDate: details.startDate || null,
+    endDate: details.endDate || null,
     durationMonths: plan?.durationMonths || null,
     issuedAt: certificate.issuedAt,
     revokedAt: certificate.revokedAt,
@@ -188,4 +199,6 @@ module.exports = {
   downloadCertificate,
   verifyCertificate,
   certificateDto,
+  studentCertificateDto,
+  buildAbsoluteVerifyUrl,
 };
