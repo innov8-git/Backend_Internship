@@ -136,13 +136,18 @@ class AuthService {
       return user;
     });
 
-    // Generate OTP for email verification (fire-and-forget — never blocks the response)
-    otpService.generateAndSendOtp({
-      email: result.email,
-      purpose: 'REGISTRATION_VERIFY',
-    }).catch((err) => {
-      logger.warn('Failed to dispatch registration OTP:', err.message);
-    });
+    // Generate and deliver verification OTP (keep account creation intact if SMTP fails,
+    // and surface otpSent so the client can prompt an immediate resend)
+    let otpSent = false;
+    try {
+      await otpService.generateAndSendOtp({
+        email: result.email,
+        purpose: 'REGISTRATION_VERIFY',
+      });
+      otpSent = true;
+    } catch (err) {
+      logger.warn(`Failed to dispatch registration OTP for ${result.email}: ${err.message}`);
+    }
 
     // Generate email verification token (fire-and-forget)
     tokenService.createEmailVerificationToken(result.id)
@@ -161,6 +166,7 @@ class AuthService {
       status: result.status,
       emailVerified: result.emailVerified,
       referralCodeUsed: result.referralCodeUsed || null,
+      otpSent,
     };
   }
 
