@@ -86,7 +86,7 @@ class OtpService {
     const expiresAt = new Date(Date.now() + OTP_EXPIRY_MS);
 
     // 4. Persist to database
-    await prisma.otpToken.create({
+    const createdOtp = await prisma.otpToken.create({
       data: {
         email: normalizedEmail,
         otpHash,
@@ -100,17 +100,26 @@ class OtpService {
       },
     });
 
-    // 5. Send Email
+    // 5. Send Email and fail fast if SMTP delivery fails (avoid trapping user in 60s cooldown)
+    let emailResult;
     try {
-      await sendOtpEmail({
+      emailResult = await sendOtpEmail({
         to: normalizedEmail,
         otp: rawOtp,
         purpose,
         name: user?.name || 'there',
       });
     } catch (err) {
+      await prisma.otpToken.delete({ where: { id: createdOtp.id } }).catch(() => {});
       logger.error(`Failed to send OTP email to ${normalizedEmail}: ${err.message}`);
-      // Do not reveal email sending failure details to client if network glitch, but let them know
+      throw ApiError.internal('Failed to deliver OTP email. Please try again.');
+    }
+
+    if (emailResult?.status === 'FAILED') {
+      await prisma.otpToken.delete({ where: { id: createdOtp.id } }).catch(() => {});
+      logger.error(
+        `Failed to deliver OTP email to ${normalizedEmail}: ${emailResult.error || 'SMTP delivery returned FAILED'}`,
+      );
       throw ApiError.internal('Failed to deliver OTP email. Please try again.');
     }
 

@@ -25,6 +25,9 @@ function getTransporter() {
     host: config.email.host,
     port: config.email.port,
     secure: config.email.port === 465,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
     auth: {
       user: config.email.user,
       pass: config.email.pass,
@@ -92,7 +95,7 @@ async function sendEmail({
     });
 
     logger.error(`📧 Email failed to ${to}: ${err.message}`);
-    return { ...job, status: 'FAILED' };
+    return { ...job, status: 'FAILED', error: err.message };
   }
 }
 
